@@ -184,3 +184,24 @@ def test_topk_bwd_dirty_output_memory(M, N, k, input_dtype, softmax):
     assert torch.equal(dx[unselected], torch.zeros_like(dx[unselected]))
     atol, rtol = TOLERANCES[input_dtype]
     torch.testing.assert_close(dx, dx_ref, atol=atol, rtol=rtol)
+
+
+@pytest.mark.parametrize("input_dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("N,k", [(64, 4), (128, 8), (256, 8), (128, 2)])
+@pytest.mark.parametrize("M", [1, 37, 1024])
+def test_topk_fp32_values(M, N, k, input_dtype):
+    """FP32 values from 16-bit input: same indices as the default path, values equal
+    to the softmax of the top-k logits computed in FP32 (MoE routing weights)."""
+    torch.random.manual_seed(0)
+    x = torch.randn(M, N, device="cuda", dtype=input_dtype)
+    val, idx = topk_fwd(x, k, softmax=True, values_dtype=torch.float32)
+    assert val.dtype == torch.float32 and idx.dtype == torch.int32
+    # Independent reference: torch.topk on FP32, softmax over the selected logits.
+    ref_logits, ref_idx = torch.topk(x.float(), k, dim=-1)
+    torch.testing.assert_close(idx.sort(-1)[0], ref_idx.int().sort(-1)[0])
+    ref_vals = torch.softmax(ref_logits, dim=-1)
+    order = idx.argsort(-1)
+    ref_order = ref_idx.argsort(-1)
+    torch.testing.assert_close(
+        val.gather(1, order), ref_vals.gather(1, ref_order), atol=1e-6, rtol=1e-5
+    )
