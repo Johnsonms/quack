@@ -22,17 +22,19 @@ def tensor_align_elems(t, leading_dim: int = -1, max_bytes: int = 16) -> int:
         return 1
     strides = t.stride()
     ndim = len(strides)
+    if leading_dim == -1 or leading_dim == ndim - 1:
+        return math.gcd(max_bytes // elem_bytes, ptr // elem_bytes, *strides[:-1])
     ld = leading_dim + ndim if leading_dim < 0 else leading_dim
-    non_lead_strides = strides[:-1] if ld == ndim - 1 else strides[:ld] + strides[ld + 1 :]
-    return math.gcd(max_bytes // elem_bytes, ptr // elem_bytes, *non_lead_strides)
+    return math.gcd(max_bytes // elem_bytes, ptr // elem_bytes, *strides[:ld], *strides[ld + 1 :])
 
 
 def validate_writable_output(t, name: str, leading_dim: int = -1) -> None:
     """Validate that a writable output tensor has stride 1 on its non-singleton
     ``leading_dim`` (the static stride-1 contract enforced by TVM-FFI)."""
-    if t.numel() == 0:
+    # Checked in order of cost on the hot path: a stride-1 output returns after one call.
+    if t.stride(leading_dim) == 1 or t.numel() == 0:
         return
-    if t.shape[leading_dim] > 1 and t.stride(leading_dim) != 1:
+    if t.shape[leading_dim] > 1:
         raise ValueError(
             f"{name} must be contiguous along dim {leading_dim}, "
             f"got shape={tuple(t.shape)} stride={t.stride()}"
@@ -41,7 +43,7 @@ def validate_writable_output(t, name: str, leading_dim: int = -1) -> None:
 
 def ensure_last_dim_contiguous(t):
     """Materialize a contiguous copy only when a non-None tensor has non-unit last-dim stride."""
-    if t is None or t.shape[-1] <= 1 or t.stride(-1) == 1:
+    if t is None or t.stride(-1) == 1 or t.shape[-1] <= 1:
         return t
     return t.contiguous()
 
@@ -56,13 +58,56 @@ def common_vecsize(
     """Largest vector width dividing ``N``, optional ``max_vec``, and every
     non-None tensor's pointer and non-leading stride alignment (in elements).
     """
-    vals = [N]
-    if max_vec is not None:
-        vals.append(max_vec)
+    g = N if max_vec is None else math.gcd(N, max_vec)
     for t in tensors:
+        if t is None:
+            continue
+        if leading_dim != -1:
+            g = math.gcd(g, tensor_align_elems(t, leading_dim, max_bytes))
+            continue
+        # tensor_align_elems(t) inlined for the common leading_dim=-1 case: this runs on
+        # every eager call of the reduction kernels, and the call overhead dominates.
+        elem_bytes = t.element_size()
+        if elem_bytes < 1 or elem_bytes > max_bytes:
+            return 1
+        ptr = t.data_ptr()
+        if ptr % elem_bytes != 0:
+            return 1
+        g = math.gcd(g, max_bytes // elem_bytes, ptr // elem_bytes, *t.stride()[:-1])
+    return g
+
+
+def fast_vecsize(
+    N: int,
+    vec_tensors,
+    last_dim_tensors=(),
+    max_vec: Optional[int] = None,
+) -> Optional[int]:
+    """``common_vecsize(N, *vec_tensors, max_vec=max_vec)`` for the common case, or ``None``.
+
+    The common case: every non-None tensor in ``vec_tensors`` has stride 1 on its last dim,
+    a power-of-2 element size of at most 16 bytes, and a 16-byte aligned base pointer and
+    non-leading strides; every non-None tensor in ``last_dim_tensors`` has stride 1 on its
+    last dim. Then ``validate_writable_output`` and ``ensure_last_dim_contiguous`` are
+    no-ops for all of them and ``common_vecsize`` reduces to ``gcd(N, 16 // max element
+    size)``, so this returns exactly what the general path would, without its per-call
+    Python cost. On ``None`` the caller runs the general checks.
+    """
+    v = 0
+    for t in vec_tensors:
+        if t is None:
+            continue
+        s = t.stride()
+        e = t.element_size()
+        if not s or s[-1] != 1 or 16 % e or (t.data_ptr() | math.gcd(*s[:-1]) * e) & 15:
+            return None
+        v = math.gcd(v, 16 // e)
+    for t in last_dim_tensors:
         if t is not None:
-            vals.append(tensor_align_elems(t, leading_dim=leading_dim, max_bytes=max_bytes))
-    return math.gcd(*vals)
+            s = t.stride()
+            if not s or s[-1] != 1:
+                return None
+    return math.gcd(N, v) if max_vec is None else math.gcd(N, v, max_vec)
 
 
 def make_fake_tensor(dtype, shape, divisibility=1, leading_dim=-1) -> Optional[cute.Tensor]:

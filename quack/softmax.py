@@ -17,6 +17,7 @@ import quack.copy_utils as copy_utils
 from quack.compile_utils import (
     common_vecsize,
     ensure_last_dim_contiguous,
+    fast_vecsize,
     make_fake_tensor as fake_tensor,
     validate_writable_output,
 )
@@ -224,16 +225,18 @@ def _softmax_fwd(x: torch.Tensor, out: torch.Tensor) -> None:
     assert x.dtype in [torch.float16, torch.bfloat16, torch.float32], "Unsupported dtype"
     if x.numel() == 0:
         return
-    validate_writable_output(out, "out")
-    x = ensure_last_dim_contiguous(x)
     N = x.size(1)
+    vecsize = fast_vecsize(N, (x, out))
+    if vecsize is None:
+        validate_writable_output(out, "out")
+        x = ensure_last_dim_contiguous(x)
+        vecsize = common_vecsize(N, x, out)
     dtype, out_dtype = [torch2cute_dtype_map[t.dtype] for t in [x, out]]
-    vecsize = common_vecsize(N, x, out)
     Softmax.compile(dtype, out_dtype, N, vecsize)(x, out)
 
 
 def softmax_fwd(x: torch.Tensor) -> torch.Tensor:
-    out = torch.empty(x.shape, dtype=x.dtype, device=x.device)
+    out = torch.empty_like(x, dtype=x.dtype, memory_format=torch.contiguous_format)
     _softmax_fwd(x, out)
     return out
 
@@ -430,17 +433,19 @@ def _softmax_backward(dy: torch.Tensor, y: torch.Tensor, dx: torch.Tensor) -> No
     assert y.dtype == dy.dtype, "dy and y must have same dtype"
     if dy.numel() == 0:
         return
-    validate_writable_output(dx, "dx")
-    dy = ensure_last_dim_contiguous(dy)
-    y = ensure_last_dim_contiguous(y)
     N = dy.size(1)
+    vecsize = fast_vecsize(N, (dy, y, dx))
+    if vecsize is None:
+        validate_writable_output(dx, "dx")
+        dy = ensure_last_dim_contiguous(dy)
+        y = ensure_last_dim_contiguous(y)
+        vecsize = common_vecsize(N, dy, y, dx)
     dtype, y_dtype, dx_dtype = [torch2cute_dtype_map[t.dtype] for t in [dy, y, dx]]
-    vecsize = common_vecsize(N, dy, y, dx)
     SoftmaxBackward.compile(dtype, y_dtype, dx_dtype, N, vecsize)(dy, y, dx)
 
 
 def softmax_bwd(dy: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
-    dx = torch.empty(dy.shape, dtype=dy.dtype, device=dy.device)
+    dx = torch.empty_like(dy, dtype=dy.dtype, memory_format=torch.contiguous_format)
     _softmax_backward(dy, y, dx)
     return dx
 

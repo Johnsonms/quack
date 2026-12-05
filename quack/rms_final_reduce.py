@@ -19,6 +19,7 @@ import quack.copy_utils as copy_utils
 from quack.compile_utils import (
     common_vecsize,
     ensure_last_dim_contiguous,
+    fast_vecsize,
     make_fake_tensor as fake_tensor,
     validate_writable_output,
 )
@@ -168,13 +169,15 @@ def _rms_final_reduce_out(
         fill_val = float("inf") if eps == 0.0 else (float("nan") if eps < 0.0 else eps**-0.5)
         rstd.fill_(fill_val)
         return
-    x = ensure_last_dim_contiguous(x)
-    x_dtype = torch2cute_dtype_map[x.dtype]
     # Vector width must divide N (predicate_k is per-vector), row stride, base
     # pointer alignment (e.g. sliced sink views from autotuned gemm_rms where
     # worst-case allocation is wider than the winning config's n_tiles), and
     # the 16-byte load width.
-    vecsize = common_vecsize(N, x)
+    vecsize = fast_vecsize(N, (x,))
+    if vecsize is None:
+        x = ensure_last_dim_contiguous(x)
+        vecsize = common_vecsize(N, x)
+    x_dtype = torch2cute_dtype_map[x.dtype]
     compiled_fn = _compile_rms_final_reduce(x_dtype, N, vecsize)
     compiled_fn(x, rstd, scale, eps)
 
