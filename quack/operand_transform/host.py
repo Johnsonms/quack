@@ -345,9 +345,16 @@ def w4_operand_views(fmt: DecodeFormat, blob, sf) -> TransformAOperand:
     if blob.data_ptr() % 16 != 0:
         raise ValueError("repacked blob data_ptr must be 16-byte aligned for TMA")
     if sf is not None:
-        if sf.ndim < 3 or sf.shape[:2] != blob.shape[:2]:
+        sf_kt = fmt.sf_k_tiles
+        if (
+            sf.ndim < 3
+            or sf.shape[0] != blob.shape[0]
+            or blob.shape[1] % sf_kt != 0
+            or sf.shape[1] != blob.shape[1] // sf_kt
+        ):
             raise ValueError(
-                f"repacked SF strip must match blob[:2]={blob.shape[:2]} with >=3 dims, "
+                f"repacked SF strip must be (blob.shape[0], blob.shape[1] / {sf_kt}, ...) "
+                f"= ({blob.shape[0]}, {blob.shape[1] / sf_kt}, ...) with >=3 dims, "
                 f"got {sf.shape}"
             )
         sf_contig, sf_elems = _cell_contiguous_and_elems(sf)

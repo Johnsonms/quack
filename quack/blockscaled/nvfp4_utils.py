@@ -451,18 +451,23 @@ def dequant_int4_awq_reference(packed, scales, zeros, group: int = 128):
 
 
 def repack_int4_awq_sf(scales, zeros, k: int):
-    """-> (N/64, K/64, 32, 2, 2) bf16 strip: slot s holds words
-    ((s_r, s_r8), (c_r, c_r8)) with c = -(128 + z) — an EXACT small-integer
-    bf16 constant. The kernel decode is HADD2(magic, c) = q - z exact, then
-    one HMUL2 by s (single rounding). The older b = -s*(z-8) HFMA2 form
-    pre-rounded b at ~ulp(8s) AND occupied both fma-pipe halves per
-    instruction; the add+mul pair is exact and HMUL2 runs at ~2x HFMA2's
-    issue rate."""
+    """-> (N/64, K/128, 32, 2, 2) bf16 strip, one column per 128-group (the
+    format's sf_k_tiles = 2: both 64-wide k-tiles of a group load the same
+    column): slot s holds words ((s_r, s_r8), (c_r, c_r8)) with c = -(128 + z)
+    — an EXACT small-integer bf16 constant. The kernel decode is
+    HADD2(magic, c) = q - z exact, then one HMUL2 by s (single rounding). The
+    older b = -s*(z-8) HFMA2 form pre-rounded b at ~ulp(8s) AND occupied both
+    fma-pipe halves per instruction; the add+mul pair is exact and HMUL2 runs
+    at ~2x HFMA2's issue rate."""
     assert scales.dtype == torch.bfloat16
     m, ng = scales.shape
-    assert m % 64 == 0 and k % 128 == 0 and ng == k // 128
+    if k % 128 != 0 or ng != k // 128:
+        raise ValueError(
+            f"int4awq needs group 128 and K % 128 == 0: got K={k} with {ng} groups"
+        )
+    assert m % 64 == 0
     b = (-(zeros.float() + 128.0)).to(torch.bfloat16)  # exact: integer in [-143, -128]
-    g, kt = m // 64, k // 64
+    g = m // 64
     dev = scales.device
     ss = torch.arange(32, device=dev)
     r = 16 * (ss >> 3) + (ss & 7)
@@ -471,10 +476,10 @@ def repack_int4_awq_sf(scales, zeros, k: int):
         + r[None, None, :, None]
         + 8 * torch.arange(2, device=dev)[None, None, None, :]
     )
-    cols = (torch.arange(kt, device=dev) // 2)[None, :, None, None]
-    sw = scales[rows, cols]  # (g, kt, 32, 2)
+    cols = torch.arange(ng, device=dev)[None, :, None, None]
+    sw = scales[rows, cols]  # (g, ng, 32, 2)
     bw = b[rows, cols]
-    return torch.stack([sw, bw], dim=3).contiguous()  # (g, kt, 32, 2words, 2)
+    return torch.stack([sw, bw], dim=3).contiguous()  # (g, ng, 32, 2words, 2)
 
 
 def quantize_nvfp4_reference(w: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:

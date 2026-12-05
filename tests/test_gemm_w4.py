@@ -254,6 +254,37 @@ def test_gemm_sf_split_k(split_k):
     assert torch.equal(out[:, :n], w_ref.t().contiguous())
 
 
+@pytest.mark.parametrize("tile_m,tile_n,split_k", [(64, 16, 1), (128, 64, 1), (64, 16, 4), (128, 16, 5)])
+def test_int4awq_strip_per_group(tile_m, tile_n, split_k):
+    """int4awq stores its scale/bias strip once per 128-group (sf_k_tiles = 2):
+    both 64-wide k-tiles of a group load the same column, including when a
+    split-k range starts on the second k-tile of a group (K=1536: 24 k-tiles,
+    split_k=5 -> ranges of 5,5,5,5,4 start at k-tiles 5 and 15). Bit-exact on
+    the one-hot probe."""
+    torch.manual_seed(17)
+    n, k = 256, 1536
+    fmt = W4_FORMATS["int4awq"]
+    w = torch.randn(n, k, device="cuda", dtype=torch.float32)
+    q, sf = fmt.quantize_reference(w)
+    blob, sf_blob = fmt.prepare(q, sf)
+    assert sf_blob.shape == (n // 64, k // 128, 32, 2, 2)
+    # strip = 1/16 of the int4 bytes (bf16 scale + bias per row per 128 columns)
+    assert sf_blob.numel() * sf_blob.element_size() * 16 == blob.numel() * blob.element_size()
+    act = torch.eye(k, device="cuda", dtype=torch.bfloat16)
+    out = gemm_w4a16(
+        act, blob, sf_blob, wformat="int4awq", tile_m=tile_m, tile_n=tile_n, split_k=split_k
+    )
+    w_ref = fmt.dequant_reference(q, sf).to(torch.bfloat16)
+    assert torch.equal(out[:, :n], w_ref.t().contiguous())
+
+
+def test_int4awq_strip_rejects_other_groups():
+    scales = torch.ones(64, 8, device="cuda", dtype=torch.bfloat16)
+    zeros = torch.zeros(64, 8, device="cuda", dtype=torch.uint8)
+    with pytest.raises(ValueError, match="group 128"):
+        U.repack_int4_awq_sf(scales, zeros, 512)  # 8 groups over K=512 = group 64
+
+
 # ── W4A8 (int4sm: promote / slow-accum format) ───────────────────────────────
 
 

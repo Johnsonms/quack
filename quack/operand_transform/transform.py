@@ -162,9 +162,12 @@ class AuxKTileStrip(AuxOperandA):
     concept is :class:`_StripAux` (element-typed boxes, no m64 structure
     needed)."""
 
-    def __init__(self, gemm, sf_bytes):
+    def __init__(self, gemm, sf_bytes, k_tiles_per_col=1):
         self.gemm = gemm
         self.sf_bytes = sf_bytes
+        # k_tiles_per_col > 1: the strip holds one column per that many k-tiles
+        # (e.g. one per 128-group at tile_k 64); k-tile kt loads column kt // k_tiles_per_col
+        self.k_tiles_per_col = k_tiles_per_col
 
     def _tm64(self):
         return self.gemm.cta_tile_shape_mnk[0] // 64
@@ -198,7 +201,18 @@ class AuxKTileStrip(AuxOperandA):
 
     def gmem_slice(self, mAux, tile_coord_mnkl, batch_idx):
         # (sfb, tm64, Gt, RestK, L) -> (sfb, tm64, RestK)
-        return mAux[None, None, tile_coord_mnkl[0], None, batch_idx]
+        g = mAux[None, None, tile_coord_mnkl[0], None, batch_idx]
+        if const_expr(self.k_tiles_per_col == 1):
+            return g
+        # stride 0 over the k-tiles of one column: the producer's k-tile index kt
+        # addresses column kt // k_tiles_per_col
+        return cute.make_tensor(
+            g.iterator,
+            cute.make_layout(
+                (g.shape[0], g.shape[1], (self.k_tiles_per_col, g.shape[2])),
+                stride=(g.stride[0], g.stride[1], (0, g.stride[2])),
+            ),
+        )
 
 
 class TransformAW4(TransformA):
@@ -268,7 +282,7 @@ class TransformAW4(TransformA):
         if self.fmt.sf_words > 0:
             # the format's SF words: a compressed colvec-per-k-group instance
             # of the k-tile strip geometry, consumed inside decode_k16
-            self.aux = AuxKTileStrip(gemm, self.fmt.sf_bytes)
+            self.aux = AuxKTileStrip(gemm, self.fmt.sf_bytes, self.fmt.sf_k_tiles)
         if gemm.arch == 120:
             # Small-N decode shapes stall at occupancy 1 (RTX 5090 measured:
             # ~500 GB/s of weight BW at (64, 32) vs ~1.5 TB/s machine peak;

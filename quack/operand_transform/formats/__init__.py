@@ -98,7 +98,16 @@ class DecodeFormat(TransformModBase):
     """
 
     # what TransformAW4 reads off a format while tracing
-    _GEOMETRY = ("name", "w8", "tile_k", "sf_words", "promote", "tile_state_words", "mma_dtype")
+    _GEOMETRY = (
+        "name",
+        "w8",
+        "tile_k",
+        "sf_words",
+        "sf_k_tiles",
+        "promote",
+        "tile_state_words",
+        "mma_dtype",
+    )
     _DEVICE_HOOKS = ("decode_k16", "make_consts", "build_tile_state", "promote_scale_pair")
 
     name: str
@@ -110,6 +119,9 @@ class DecodeFormat(TransformModBase):
     # roundtrip fixture by default, never silently skipped.
     roundtrip = True
     sf_words = 0
+    # k-tiles that share one strip column: the strip is stored once per
+    # sf_k_tiles * tile_k k-columns and each of those k-tiles loads the same column
+    sf_k_tiles = 1
     promote = False
     tile_state_words = 0
     # the MMA compute dtype decode_k16 produces (the gemm ctor a_dtype);
@@ -258,6 +270,7 @@ class Int4Awq(DecodeFormat):
 
     name = "int4awq"
     sf_words = 2
+    sf_k_tiles = 2  # one strip column per 128-group (tile_k 64)
 
     def make_consts(self):
         return U.pin_b32_vreg(0x43004300)  # magic only; the bias rides the strip
