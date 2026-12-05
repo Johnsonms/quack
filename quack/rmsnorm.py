@@ -664,15 +664,15 @@ def rmsnorm_fwd(
     # and torch.compile unhappy. Also allocate memory for out and residual_out if they are None
     # so that _layer_norm_fwd_impl doesn't have to return them.
     out_dtype = x.dtype if out_dtype is None else out_dtype
-    out = torch.empty(x.shape, device=x.device, dtype=out_dtype)
+    out = torch.empty_like(x, dtype=out_dtype, memory_format=torch.contiguous_format)
     rstd = torch.empty(*x.shape[:-1], device=x.device, dtype=torch.float32) if store_rstd else None
     if residual is not None and residual_dtype is None:
         residual_dtype = residual.dtype
     if residual is not None or (residual_dtype is not None and residual_dtype != x.dtype):
-        residual_out = torch.empty(
-            x.shape,
-            device=x.device,
+        residual_out = torch.empty_like(
+            x,
             dtype=residual_dtype if residual_dtype is not None else x.dtype,
+            memory_format=torch.contiguous_format,
         )
     else:
         residual_out = None
@@ -1772,9 +1772,11 @@ def rmsnorm_bwd(
         if has_residual and dresidual is None:
             dresidual = dx
         return dx, dw, None, dresidual
-    dx = torch.empty(x.shape, device=device, dtype=x.dtype)
+    dx = torch.empty_like(x, dtype=x.dtype, memory_format=torch.contiguous_format)
     if dresidual_out is not None and dresidual_out.dtype != dx.dtype:
-        dresidual = torch.empty(x.shape, device=device, dtype=dresidual_out.dtype)
+        dresidual = torch.empty_like(
+            x, dtype=dresidual_out.dtype, memory_format=torch.contiguous_format
+        )
     else:
         dresidual = None
     sm_count = get_sm_count(N, device)
@@ -1833,7 +1835,7 @@ def _rmsnorm_bwd_f(
     real fake. Returns (dx, dw_partial); when dresidual_out (same dtype as x)
     is given, the kernel folds the grad-accumulate add into dx (the
     has_residual path). Compiler-facing; eager code uses rmsnorm_bwd()."""
-    dx = torch.empty(x.shape, device=x.device, dtype=x.dtype)
+    dx = torch.empty_like(x, dtype=x.dtype, memory_format=torch.contiguous_format)
     dw_partial = torch.empty((sm_count, x.size(-1)), device=x.device, dtype=torch.float32)
     _rmsnorm_bwd(
         x,
@@ -1855,7 +1857,7 @@ def _rmsnorm_bwd_f(
 @_rmsnorm_bwd_f.register_fake
 def _(x, weight, dout, rstd, dresidual_out=None, sm_count=0, is_layernorm=False, weight_offset=0.0):
     return (
-        torch.empty(x.shape, device=x.device, dtype=x.dtype),
+        torch.empty_like(x, dtype=x.dtype, memory_format=torch.contiguous_format),
         torch.empty((sm_count, x.size(-1)), device=x.device, dtype=torch.float32),
     )
 
@@ -1876,8 +1878,14 @@ def _rmsnorm_bwd_f_dual(
     dresidual_out written twice by one kernel — dx in dx_dtype (a gemm-ready
     operand) and dresidual in dresidual_out's dtype (the stream continuation).
     Returns (dx, dw_partial, dresidual)."""
-    dx = torch.empty(x.shape, device=x.device, dtype=dx_dtype if dx_dtype is not None else x.dtype)
-    dresidual = torch.empty(x.shape, device=x.device, dtype=dresidual_out.dtype)
+    dx = torch.empty_like(
+        x,
+        dtype=dx_dtype if dx_dtype is not None else x.dtype,
+        memory_format=torch.contiguous_format,
+    )
+    dresidual = torch.empty_like(
+        x, dtype=dresidual_out.dtype, memory_format=torch.contiguous_format
+    )
     dw_partial = torch.empty((sm_count, x.size(-1)), device=x.device, dtype=torch.float32)
     _rmsnorm_bwd(
         x,
@@ -1909,9 +1917,13 @@ def _(
     dx_dtype=None,
 ):
     return (
-        torch.empty(x.shape, device=x.device, dtype=dx_dtype if dx_dtype is not None else x.dtype),
+        torch.empty_like(
+            x,
+            dtype=dx_dtype if dx_dtype is not None else x.dtype,
+            memory_format=torch.contiguous_format,
+        ),
         torch.empty((sm_count, x.size(-1)), device=x.device, dtype=torch.float32),
-        torch.empty(x.shape, device=x.device, dtype=dresidual_out.dtype),
+        torch.empty_like(x, dtype=dresidual_out.dtype, memory_format=torch.contiguous_format),
     )
 
 
@@ -2164,7 +2176,7 @@ def layernorm_fwd(
 
     M, N = x.shape
     device = x.device
-    out = torch.empty(x.shape, device=device, dtype=x.dtype)
+    out = torch.empty_like(x, dtype=x.dtype, memory_format=torch.contiguous_format)
     rstd = torch.empty(M, device=device, dtype=torch.float32) if return_rstd else None
     mean = torch.empty(M, device=device, dtype=torch.float32) if return_mean else None
 
@@ -2206,7 +2218,7 @@ def layernorm_bwd(
     assert weight.dim() == 1, "Weight must be 1D"
     device = x.device
     N = x.size(-1)
-    dx = torch.empty(x.shape, device=device, dtype=x.dtype)
+    dx = torch.empty_like(x, dtype=x.dtype, memory_format=torch.contiguous_format)
     sm_count = get_sm_count(N, device)
     dw_partial = torch.empty(sm_count, N, device=device, dtype=torch.float32)
     db_partial = torch.empty(sm_count, N, device=device, dtype=torch.float32) if has_bias else None

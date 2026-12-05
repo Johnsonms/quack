@@ -233,7 +233,7 @@ def _softmax_fwd(x: torch.Tensor, out: torch.Tensor) -> None:
 
 
 def softmax_fwd(x: torch.Tensor) -> torch.Tensor:
-    out = torch.empty(x.shape, dtype=x.dtype, device=x.device)
+    out = torch.empty_like(x, dtype=x.dtype, memory_format=torch.contiguous_format)
     _softmax_fwd(x, out)
     return out
 
@@ -440,7 +440,7 @@ def _softmax_backward(dy: torch.Tensor, y: torch.Tensor, dx: torch.Tensor) -> No
 
 
 def softmax_bwd(dy: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
-    dx = torch.empty(dy.shape, dtype=dy.dtype, device=dy.device)
+    dx = torch.empty_like(dy, dtype=dy.dtype, memory_format=torch.contiguous_format)
     _softmax_backward(dy, y, dx)
     return dx
 

@@ -433,7 +433,11 @@ def cross_entropy_fwd(
     loss = torch.empty(M, device=device, dtype=torch.float32)
     lse = torch.empty(M, device=device, dtype=torch.float32) if return_lse else None
     dx = (
-        (torch.empty(x.shape, dtype=x.dtype, device=device) if not inplace_backward else x)
+        (
+            torch.empty_like(x, dtype=x.dtype, memory_format=torch.contiguous_format)
+            if not inplace_backward
+            else x
+        )
         if return_dx
         else None
     )
@@ -728,7 +732,7 @@ def cross_entropy_bwd(
             ignore_index=ignore_index,
         )
     else:
-        dx = torch.empty(x.shape, dtype=x.dtype, device=x.device)
+        dx = torch.empty_like(x, dtype=x.dtype, memory_format=torch.contiguous_format)
         cross_entropy_bwd_out(
             x=x,
             target=target,
