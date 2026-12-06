@@ -197,27 +197,42 @@ def gemm_w4a16_split_k_buffers(
     n_full: int,
     tile_m: int,
     tile_n: int,
+    split_k: int,
     cluster_n: int = 1,
     device=None,
+    max_resident_ctas: Optional[int] = None,
 ) -> tuple[Tensor, Tensor]:
     """Zeroed ``(semaphore, workspace)`` for reuse via ``gemm_w4a16(...,
     split_k_buffers=)`` at activation rows ``m``, padded weight rows ``n_full``
-    and the given explicit tiles (pass the same tile_m / tile_n / cluster_n /
-    split_k > 1 to every call that uses them). One buffer per (m, shape, tiles);
-    single stream at a time."""
+    and the given explicit tiles and ``split_k`` (pass the same tile_m / tile_n /
+    cluster_n / split_k > 1 to every call that uses them). One buffer per
+    (m, shape, tiles, split_k); single stream at a time.
+
+    The workspace size selects the serial commit protocol, as in
+    ``alloc_split_k_kernel_buffers``: when every split of every tile is resident
+    at once (``ntiles * split_k <= max_resident_ctas``) each non-finalizing split
+    gets its own slice. ``max_resident_ctas`` defaults to the SM count times the
+    W4 decode occupancy (2 CTAs/SM for tile_n <= 32 on SM90/SM120, except
+    3-warpgroup SM90 tiles), matching what the runtime uses for these launches."""
     device = torch.device("cuda") if device is None else torch.device(device)
+    cap = get_device_capacity(device)
+    if max_resident_ctas is None:
+        occupancy = 2 if (cap[0] in (9, 12) and tile_n <= 32 and not (cap[0] == 9 and tile_m == 192)) else 1
+        max_resident_ctas = torch.cuda.get_device_properties(device).multi_processor_count * occupancy
     # Only the shape/dtype/device of D are read: a stride-0 view allocates nothing.
     # D is the caller-oriented (m, n_full) output the kernel sees transposed.
     D = torch.empty(1, dtype=torch.bfloat16, device=device).expand(m, n_full)
     return alloc_split_k_kernel_buffers(
         D,
+        split_k,
         SplitKMode.SERIAL,
         tile_m,
         tile_n,
         1,
         cluster_n,
-        get_device_capacity(device)[0],
+        cap[0],
         d_transposed=True,
+        max_resident_ctas=max_resident_ctas,
     )
 
 

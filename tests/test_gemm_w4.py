@@ -188,7 +188,7 @@ def test_gemm_w4a16_split_k_buffers_reuse(m):
     act = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
     kw = dict(wformat="qtip2s", tile_m=tile_m, tile_n=tile_n, split_k=2)
     ref = gemm_w4a16(act, blob, **kw)  # per-call scratch (default)
-    sem, ws = gemm_w4a16_split_k_buffers(m, n, tile_m, tile_n)
+    sem, ws = gemm_w4a16_split_k_buffers(m, n, tile_m, tile_n, split_k=2)
     for _ in range(3):
         out = gemm_w4a16(act, blob, split_k_buffers=(sem, ws), **kw)
         torch.cuda.synchronize()
