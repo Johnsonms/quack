@@ -339,3 +339,51 @@ def test_autotune_sweeps_on_one_tuner_do_not_interleave(monkeypatch):
                 t.join(10)
     assert not first.is_alive() and not second.is_alive()
     assert benched == ["first", "first", "second", "second"]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("l2_cold", [False, True])
+def test_autotune_oom_sweep_is_not_persisted(monkeypatch, tmp_path, l2_cold):
+    """A sweep in which a candidate ran out of memory is used by this process only, so
+    the next process benches again; a sweep with any other failure is persisted."""
+    import quack.autotuner as at
+    from quack.autotuner import Autotuner, AutotuneConfig
+
+    monkeypatch.setattr(at, "_gpu_warmup", lambda *a, **k: None)
+    monkeypatch.setenv("QUACK_AUTOTUNE_CACHE_DIR", str(tmp_path))
+    state = {"error": None, "benched": 0}
+
+    def time_block(block):
+        state["benched"] += 1
+        if block == 0 and state["error"] is not None:
+            raise state["error"]
+        return [1.0 + block] * 3  # block=0 is the fast one
+
+    def l2_bench(fn, arg_sets, kwarg_sets, extra_kwargs, **kw):
+        return time_block(extra_kwargs["block"])
+
+    def bench(fn, quantiles=None, **kw):
+        fn()  # records the candidate's block
+        return time_block(state["block"])
+
+    monkeypatch.setattr(at, "bench_cuda_graph_l2_rotate", l2_bench)
+
+    def sweep(error):  # a fresh tuner stands in for a new process
+        state["error"], state["benched"] = error, 0
+        tuner = Autotuner(
+            lambda x, block=0: state.__setitem__("block", block),
+            key=[],
+            configs=[AutotuneConfig(block=b) for b in (0, 1)],
+            do_bench=None if l2_cold else bench,
+            cache_results=True,
+        )
+        tuner(torch.empty(4, device="cuda"))
+        return tuner.cache[next(iter(tuner.cache))].kwargs["block"], state["benched"]
+
+    files = lambda: list(tmp_path.rglob("*.autotune.json"))  # noqa: E731
+    assert sweep(torch.cuda.OutOfMemoryError("CUDA out of memory")) == (1, 2)
+    assert not files()  # not written
+    assert sweep(None) == (0, 2) and len(files()) == 1  # benched again
+    files()[0].unlink()
+    assert sweep(RuntimeError("smem overflow")) == (1, 2) and len(files()) == 1  # written
+    assert sweep(None) == (1, 0)  # loaded, no sweep
