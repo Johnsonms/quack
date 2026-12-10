@@ -3149,3 +3149,33 @@ def test_per_cta_smem_capacity_and_stage_floor():
             )
 
     run_traced(_check_stages)
+
+
+def test_functional_custom_ops_take_m_major_operands():
+    """quack::gemm / quack::gemm_add pass m-major A and C to gemm() as they are (gemm()
+    supports them): no per-call copy, same result as the k-major / n-major call."""
+    if not torch.cuda.is_available() or get_device_capacity(torch.device("cuda"))[0] < 9:
+        pytest.skip("needs SM90+")
+    torch.manual_seed(0)
+    m, k, n = 256, 512, 384
+    A = torch.randn(m, k, dtype=torch.bfloat16, device="cuda") / math.sqrt(k)
+    B = torch.randn(k, n, dtype=torch.bfloat16, device="cuda") / math.sqrt(k)
+    C = torch.randn(m, n, dtype=torch.bfloat16, device="cuda")
+    A_m, C_m = A.t().contiguous().t(), C.t().contiguous().t()  # m-major views
+    assert A_m.stride(-1) != 1 and C_m.stride(-1) != 1
+
+    def allocs(fn):
+        fn()  # compile / warm
+        torch.cuda.synchronize()
+        before = torch.cuda.memory_stats()["allocation.all.allocated"]
+        out = fn()
+        torch.cuda.synchronize()
+        return out, torch.cuda.memory_stats()["allocation.all.allocated"] - before
+
+    ref_g, n_g = allocs(lambda: torch.ops.quack.gemm(A, B, tuned=False))
+    out_g, n_gm = allocs(lambda: torch.ops.quack.gemm(A_m, B, tuned=False))
+    ref_a, n_a = allocs(lambda: torch.ops.quack.gemm_add(A, B, C, tuned=False))
+    out_a, n_am = allocs(lambda: torch.ops.quack.gemm_add(A_m, B, C_m, tuned=False))
+    torch.testing.assert_close(out_g, ref_g, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(out_a, ref_a, atol=1e-5, rtol=1e-5)
+    assert (n_gm, n_am) == (n_g, n_a)  # no extra allocation for a copy of A or C

@@ -2072,6 +2072,11 @@ def gemm_add_ref(
 # the autograd Functions (or post-grad graphs, which are already differentiated).
 
 
+def _unit_stride_last2(t: Tensor) -> Tensor:
+    """``t`` if one of its last two dims has unit stride, else a contiguous copy."""
+    return t if t.stride(-1) == 1 or t.stride(-2) == 1 else t.contiguous()
+
+
 @torch.library.custom_op("quack::gemm_add", mutates_args=(), device_types="cuda")
 def _gemm_add_functional(
     A: Tensor,  # (M, K) or (L, M, K)
@@ -2089,10 +2094,8 @@ def _gemm_add_functional(
     """Functional D = alpha * A @ B + beta * C [+ bias]."""
     from quack.cache.async_compile import wait_pool
 
-    if A.stride(-1) != 1:
-        A = A.contiguous()
-    if C.stride(-1) != 1:
-        C = C.contiguous()
+    # gemm_add takes k- or m-major A and n- or m-major C as they are.
+    A, C = _unit_stride_last2(A), _unit_stride_last2(C)
     with wait_pool():
         return gemm_add(
             A,
@@ -2139,8 +2142,7 @@ def _gemm_functional(
     """Functional D = alpha * A @ B [+ bias]."""
     from quack.cache.async_compile import wait_pool
 
-    if A.stride(-1) != 1:
-        A = A.contiguous()
+    A = _unit_stride_last2(A)  # gemm takes k- or m-major A as it is
     with wait_pool():
         return gemm(
             A,
