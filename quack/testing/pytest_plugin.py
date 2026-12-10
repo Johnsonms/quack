@@ -32,6 +32,7 @@ from _pytest.runner import get_reraise_exceptions, runtestprotocol
 from _pytest.warnings import catch_warnings_for_item
 
 from quack.cache.async_compile import (
+    POOL_WEDGE_TIMEOUT_S,
     CompilePending,
     activate,
     deactivate,
@@ -438,7 +439,7 @@ class _DeferAndRetry:
     #: while the kernel polls "pending": a retry may come long after its
     #: kernel is ready, and that says nothing about the pool. Class attribute
     #: so the regression tests can shrink it.
-    _WEDGE_TIMEOUT_S = 600.0
+    _WEDGE_TIMEOUT_S = POOL_WEDGE_TIMEOUT_S
 
     def __init__(self, pool, config):
         self.pool = pool
