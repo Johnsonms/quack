@@ -211,6 +211,26 @@ def test_pool_poll_external_lifecycle(tmp_path):
 # ---------------------------------------------------------------------------
 
 
+def test_pool_wait_timeout_ignores_queue_time():
+    """wait()'s timeout counts compile time only: a job queued behind a longer one on a
+    busy pool is not reported failed while it waits for a worker."""
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    executor = ThreadPoolExecutor(max_workers=1)
+    pool = CompilePool(executor=executor)
+    try:
+        pool._futures["long"] = executor.submit(time.sleep, 1.0)  # returns None: success
+        pool._futures["short"] = executor.submit(time.sleep, 0.2)
+        assert pool.wait("short", timeout=0.6) == ("done", None)
+        # A job that runs past the timeout is still reported.
+        pool._futures["stuck"] = executor.submit(time.sleep, 1.0)
+        state, err = pool.wait("stuck", timeout=0.3)
+        assert state == "failed" and "still compiling" in err
+    finally:
+        executor.shutdown(wait=True)
+
+
 def test_deferral_releases_test_locals_without_gc(tmp_path):
     """Discarding CompilePending must not leave test tensors in traceback cycles."""
     (tmp_path / "conftest.py").write_text('pytest_plugins = ["quack.testing.pytest_plugin"]\n')
@@ -1514,6 +1534,8 @@ def test_wait_pool_waits_without_raising_and_pool_scope_clears(monkeypatch, tmp_
     from quack.cache.async_compile import CompilePending, pool_scope, should_wait_pool, wait_pool
 
     class _FakePool:
+        _futures: dict = {}  # no local futures: wait() times from the first poll
+
         def __init__(self):
             self.submitted = []
             self.polls = 0
@@ -1578,6 +1600,8 @@ def test_wait_pool_foreign_flock_release_resubmits_locally(monkeypatch, tmp_path
     from quack.cache.async_compile import wait_pool
 
     class _ForeignThenLocalPool:
+        _futures: dict = {}  # no local futures: wait() times from the first poll
+
         def __init__(self):
             self.external_marked = []
             self.submitted = []

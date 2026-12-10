@@ -497,14 +497,20 @@ class CompilePool:
         }
 
     def wait(self, sha: str, timeout: float = 180.0) -> tuple[str, Optional[str]]:
-        """Block until ``sha`` leaves ``'pending'`` or ``timeout`` seconds elapse."""
-        deadline = time.monotonic() + timeout
+        """Block until ``sha`` leaves ``'pending'`` or it has compiled for ``timeout`` seconds.
+
+        Time spent queued behind other compiles does not count: the clock starts when a
+        worker picks the job up (at once for a compile in another process)."""
+        fut = self._futures.get(sha)
+        deadline = None
         while True:
             state, err = self.poll(sha)
             if state != "pending":
                 return state, err
-            if time.monotonic() >= deadline:
-                return "failed", f"pool timed out waiting for {sha[:12]} after {timeout:.0f}s"
+            if deadline is None and (fut is None or fut.running()):
+                deadline = time.monotonic() + timeout
+            if deadline is not None and time.monotonic() >= deadline:
+                return "failed", f"pool timed out: {sha[:12]} still compiling after {timeout:.0f}s"
             time.sleep(0.05)
 
     def shutdown(self) -> None:
