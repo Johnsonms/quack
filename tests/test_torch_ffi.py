@@ -404,6 +404,12 @@ def test_codegen_no_python_fallback(monkeypatch):
         assert "custom_op_wrapper" not in src
 
 
+# torch < 2.15: AOTInductor's proxy executor leaves an empty ``int[]`` argument unset, so the
+# boxed call asserts ("Expected IntList but got None"). This plan has no int scalars.
+@pytest.mark.skipif(
+    tuple(int(v) for v in torch.__version__.split("+")[0].split(".")[:2]) < (2, 15),
+    reason="AOTInductor cannot pass an empty int[] to a custom op before torch 2.15",
+)
 def test_aoti_export_rmsnorm_in_process_dynamic():
     """In-process AOTInductor export/reload of generic quack_c::run_tvm_ffi with dynamic M."""
     from cutlass import BFloat16
