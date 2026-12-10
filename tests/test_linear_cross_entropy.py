@@ -325,3 +325,30 @@ def test_scaled_exp_lce_out_of_range_target(bad_label):
     # the excluded row contributes nothing, so dx and dW match the ignored run
     torch.testing.assert_close(dx, dx_ref, atol=0, rtol=0)
     torch.testing.assert_close(dw, dw_ref, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("bad_label", ["V", "-1", "3+2**32"])
+def test_scaled_exp_lce_loss_only_out_of_range_target(bad_label):
+    """No-grad (loss-only) scaled-exp path: a non-ignored label outside [0, V) gives a NaN
+    loss for its row instead of reading an unwritten target logit, including an int64 label
+    whose low 32 bits are a valid class; every other row matches the fp32 reference."""
+    from quack.linear_cross_entropy import _scaled_exp_lce_loss_only
+
+    device = "cuda"
+    M, D, V, row = 256, 192, 1024, 5
+    torch.random.manual_seed(0)
+    x = (torch.randn(M, D, device=device) * 0.5).to(torch.bfloat16)
+    w = (torch.randn(V, D, device=device) * D**-0.5).to(torch.bfloat16)
+    _require_scaled_exp(x, w, 128, "sum")
+    t = torch.randint(0, V, (M,), device=device)
+    t[row] = {"V": V, "-1": -1, "3+2**32": 3 + 2**32}[bad_label]
+    t[row + 1] = -100  # an ignored row next to it
+    logits = x.float() @ w.float().T
+    ref = torch.logsumexp(logits, -1) - logits.gather(1, t.clamp(0, V - 1)[:, None])[:, 0]
+    with torch.no_grad():
+        loss = _scaled_exp_lce_loss_only(x, w, t, -100)
+        total = scaled_exp_linear_cross_entropy(x, w, t, reduction="sum")
+    assert torch.isnan(loss[row]) and loss[row + 1] == 0 and torch.isnan(total)
+    keep = torch.ones(M, dtype=torch.bool, device=device)
+    keep[row : row + 2] = False
+    torch.testing.assert_close(loss[keep], ref[keep], atol=2e-2, rtol=1e-2)
