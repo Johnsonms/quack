@@ -404,7 +404,25 @@ def test_codegen_no_python_fallback(monkeypatch):
         assert "custom_op_wrapper" not in src
 
 
-def test_aoti_export_rmsnorm_in_process_dynamic():
+# torch < 2.15: AOTInductor's proxy executor leaves an empty ``int[]`` argument unset, so the
+# boxed call asserts ("Expected IntList but got None"). This plan has no int scalars, so the
+# natural call passes ``[]`` (torch >= 2.15 only); a one-element list the plan never reads
+# passes on the torch versions tested (2.14.0, 2.14.1, 2.15.0).
+@pytest.mark.parametrize(
+    "i_scalars",
+    [
+        pytest.param(
+            [],
+            id="empty_int_list",
+            marks=pytest.mark.skipif(
+                tuple(int(v) for v in torch.__version__.split("+")[0].split(".")[:2]) < (2, 15),
+                reason="AOTInductor cannot pass an empty int[] to a custom op before torch 2.15",
+            ),
+        ),
+        pytest.param([0], id="dummy_int"),
+    ],
+)
+def test_aoti_export_rmsnorm_in_process_dynamic(i_scalars):
     """In-process AOTInductor export/reload of generic quack_c::run_tvm_ffi with dynamic M."""
     from cutlass import BFloat16
     from quack.rmsnorm import _compile_rmsnorm_fwd
@@ -433,7 +451,7 @@ def test_aoti_export_rmsnorm_in_process_dynamic():
         def forward(self, x, w):
             out = torch.empty_like(x)
             rstd = torch.empty(x.shape[0], device=x.device, dtype=torch.float32)
-            torch.ops.quack_c.run_tvm_ffi(plan_id, nonce, [x, w], [out, rstd], [1e-6], [])
+            torch.ops.quack_c.run_tvm_ffi(plan_id, nonce, [x, w], [out, rstd], [1e-6], i_scalars)
             return out
 
     m = RmsMod()
