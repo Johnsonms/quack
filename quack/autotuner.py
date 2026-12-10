@@ -368,13 +368,14 @@ class Autotuner:
             # Stamp compute capability once on the first CUDA tensor across
             # args/kwargs (callers may pass all tensors as kwargs): self.cache
             # is probed before prune_configs and disk caches can be shared across
-            # GPUs, while guarding with dev_added keeps this hot loop cheap.
-            dev_added = False
+            # GPUs, while guarding with device keeps this hot loop cheap. The
+            # sweep also runs on that device.
+            device = None
             for idx, arg in enumerate(args):
                 if isinstance(arg, Tensor):
-                    if not dev_added and arg.is_cuda:
-                        key.append(get_device_capacity(arg.device))
-                        dev_added = True
+                    if device is None and arg.is_cuda:
+                        device = arg.device
+                        key.append(get_device_capacity(device))
                     key.append(arg_names[idx] if idx < len(arg_names) else idx)
                     # tuple(arg.shape), not arg.shape: torch.Size would change the
                     # str() of the key and invalidate on-disk autotune caches.
@@ -384,9 +385,9 @@ class Autotuner:
                     key.append(arg.dtype)
             for name, arg in kwargs.items():
                 if isinstance(arg, Tensor) and name in arg_name_set:
-                    if not dev_added and arg.is_cuda:
-                        key.append(get_device_capacity(arg.device))
-                        dev_added = True
+                    if device is None and arg.is_cuda:
+                        device = arg.device
+                        key.append(get_device_capacity(device))
                     key.append(name)
                     key.append(tuple(arg.shape))
                     key.append(tuple([s if s < 2 else 2 for s in arg.stride()]))
@@ -398,7 +399,7 @@ class Autotuner:
                 # One sweep at a time per tuner: the sweep keeps per-call state on
                 # self (nargs, the L2-cold argument sets) and threads share tuners.
                 with self._tune_lock:
-                    used_cached_result = not self._tune(key, args, kwargs)
+                    used_cached_result = not self._tune(key, args, kwargs, device)
             config = self.cache[key]
         else:
             config = self.configs[0]
@@ -414,7 +415,7 @@ class Autotuner:
             )
         return self.fn(*args, **kwargs, **config.all_kwargs())
 
-    def _tune(self, key, args, kwargs) -> bool:
+    def _tune(self, key, args, kwargs, device) -> bool:
         """Tune ``key`` (under ``_tune_lock``). False if another thread already did."""
         if key in self.cache:
             return False
@@ -561,10 +562,13 @@ class Autotuner:
                 self.cache[key] = builtins.min(timings, key=timings.get)
                 self.configs_timings = timings
 
-            if self.cache_results:
-                self.check_disk_cache(key, pruned_configs, benchmark)
-            else:
-                benchmark()
+            # Warm-up, L2 sizing, capture and timing all use the current device:
+            # make it the inputs' device (no-op when there is no CUDA tensor).
+            with torch.cuda.device(device):
+                if self.cache_results:
+                    self.check_disk_cache(key, pruned_configs, benchmark)
+                else:
+                    benchmark()
         finally:
             self.nargs = None
         return True
