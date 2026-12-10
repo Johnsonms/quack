@@ -333,8 +333,9 @@ def register_plan(
         raise RuntimeError("quack C++ bridge is not available")
 
     with _LOCK:
-        if cache_key is not None and cache_key in _PLAN_CACHE:
-            return _PLAN_CACHE[cache_key]
+        hit = _PLAN_CACHE.get(cache_key) if cache_key is not None else None
+        if hit is not None and hit != (-1, 0):  # a remembered failure is replaced by this plan
+            return hit
 
         raw_fn = getattr(compiled_fn, "_tvm_ffi_function", compiled_fn)
         if not isinstance(raw_fn, tvm_ffi.Function):
@@ -422,15 +423,20 @@ def _resolve_generic_plan(
     elif _FIRST_DEVICE_CAP != cap:
         return (-1, 0)
     cache_key = (compile_fn, _typed_cache_key(key), int(dev_idx), recipe)
-    if cache_key in _PLAN_CACHE:
-        return _PLAN_CACHE[cache_key]
+    hit = _PLAN_CACHE.get(cache_key)
+    # a failure remembered in auto mode is resolved again in strict mode, so it raises
+    if hit is not None and (hit != (-1, 0) or not is_strict()):
+        return hit
     try:
         with _disable_current_modes(), torch.cuda.device(dev):
             compiled = compile_fn(*key)
         return register_plan(compiled, recipe, cache_key=cache_key)
     except Exception as exc:
         warn_plan_fallback(getattr(compile_fn, "__qualname__", str(compile_fn)), exc)
-        return (-1, 0)
+        # Remember the failure (auto mode; strict mode raised above), so a retrace of this
+        # key falls back at once instead of recompiling. setdefault: never overwrite a plan
+        # another thread registered for this key meanwhile.
+        return _PLAN_CACHE.setdefault(cache_key, (-1, 0))
 
 
 def try_launch(
