@@ -57,6 +57,10 @@ else:
 
 import cloudpickle
 
+#: How long a pool job may sit queued before anyone gives up on it: :meth:`CompilePool.wait`
+#: for a job no worker has started, and the pytest plugin's wedge deadline for a deferred test.
+POOL_WEDGE_TIMEOUT_S = 600.0
+
 
 class Fallback(NamedTuple):
     """One kernel that an active pool should have compiled and did not.
@@ -496,15 +500,35 @@ class CompilePool:
             "errors": errors,
         }
 
-    def wait(self, sha: str, timeout: float = 180.0) -> tuple[str, Optional[str]]:
-        """Block until ``sha`` leaves ``'pending'`` or ``timeout`` seconds elapse."""
-        deadline = time.monotonic() + timeout
+    def wait(
+        self, sha: str, timeout: float = 180.0, queue_timeout: float = POOL_WEDGE_TIMEOUT_S
+    ) -> tuple[str, Optional[str]]:
+        """Block until ``sha`` leaves ``'pending'``.
+
+        ``timeout`` counts compile time only: the clock starts when the job's future is
+        running (at once for a key another process compiles, which has no local future), so
+        time spent queued behind other compiles on a busy pool does not count. A job that is
+        never started (a wedged worker holds the queue) is given up after ``queue_timeout``
+        seconds of waiting. On a process pool a future is "running" once it enters the
+        executor's call queue (up to ``max_workers + 1`` jobs ahead of the workers), so the
+        compile clock can also cover the jobs already in that queue (about two compiles)."""
+        fut = self._futures.get(sha)
+        start = time.monotonic()
+        deadline = None
         while True:
             state, err = self.poll(sha)
             if state != "pending":
                 return state, err
-            if time.monotonic() >= deadline:
-                return "failed", f"pool timed out waiting for {sha[:12]} after {timeout:.0f}s"
+            now = time.monotonic()
+            if deadline is None:
+                if fut is None or fut.running():
+                    deadline = now + timeout
+                elif now - start >= queue_timeout:
+                    return "failed", (
+                        f"pool timed out: {sha[:12]} not started after {queue_timeout:.0f}s queued"
+                    )
+            if deadline is not None and now >= deadline:
+                return "failed", f"pool timed out: {sha[:12]} still compiling after {timeout:.0f}s"
             time.sleep(0.05)
 
     def shutdown(self) -> None:
