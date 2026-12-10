@@ -294,3 +294,34 @@ def test_chunked_linear_cross_entropy_partial_grad(frozen, chunk_size, use_scale
     else:
         assert w.grad is None
         assert torch.allclose(x.grad, x_full.grad, atol=1e-5, rtol=1e-3)
+
+
+@pytest.mark.parametrize("bad_label", ["V", "-1"])
+def test_scaled_exp_lce_out_of_range_target(bad_label):
+    """A non-ignored label outside [0, V) gives a NaN loss and must not touch other rows.
+    The scaled-exp glue used to write its target fix at E[i * V + y], i.e. into a
+    neighbouring row's logits (y = V lands in row i + 1, y = -1 in row i - 1)."""
+    device = "cuda"
+    M, D, V, chunk_size, row = 256, 192, 1024, 128, 5
+    torch.random.manual_seed(0)
+    x0 = (torch.randn(M, D, device=device) * 0.5).to(torch.bfloat16)
+    w0 = (torch.randn(V, D, device=device) * D**-0.5).to(torch.bfloat16)
+    _require_scaled_exp(x0, w0, chunk_size, "sum")
+    t0 = torch.randint(0, V, (M,), device=device)
+
+    def run(label):
+        x, w = x0.clone().requires_grad_(), w0.clone().requires_grad_()
+        t = t0.clone()
+        t[row] = label
+        loss = chunked_linear_cross_entropy(
+            x, w, t, chunk_size=chunk_size, reduction="sum", use_scaled_exp=True
+        )
+        loss.backward()
+        return loss.detach(), x.grad, w.grad
+
+    loss_ref, dx_ref, dw_ref = run(-100)  # the same row, ignored
+    loss, dx, dw = run(V if bad_label == "V" else -1)
+    assert torch.isfinite(loss_ref) and torch.isnan(loss)
+    # the excluded row contributes nothing, so dx and dW match the ignored run
+    torch.testing.assert_close(dx, dx_ref, atol=0, rtol=0)
+    torch.testing.assert_close(dw, dw_ref, atol=0, rtol=0)
