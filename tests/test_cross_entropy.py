@@ -766,3 +766,55 @@ def test_cross_entropy_target_logit_aliasing_and_invalid_targets():
     cross_entropy_fwd_out(x_oob_work2, t_oob, x_oob, loss_oob_tl, None, x_oob_work2, w_oob, -100)
     assert torch.isfinite(loss_oob_tl[0]) and loss_oob_tl[5] == 0.0
     assert torch.isnan(loss_oob_tl[1:5]).all()
+
+
+@pytest.mark.parametrize("target_dtype", [torch.int32, torch.int64])
+@pytest.mark.parametrize("has_weight", [False, True])
+def test_cross_entropy_bwd_invalid_targets(target_dtype, has_weight):
+    """The backward must classify labels like the forward: out-of-range non-ignored labels
+    (negative != ignore_index, >= N, int64 values that alias a class or ignore_index once
+    truncated to int32) get a NaN gradient row and never index weight; valid and ignored rows
+    are unaffected."""
+    device = "cuda"
+    M, N, ignore_index = 8, 1000, -100
+    torch.random.manual_seed(0)
+    x = 0.1 * torch.randn(M, N, device=device, dtype=torch.float32)
+    labels = [3, -1, N, N + 1, 5, 9, ignore_index, 7]
+    if target_dtype == torch.int64:
+        labels[4], labels[5] = (1 << 32) + 5, (1 << 32) + ignore_index
+    target = torch.tensor(labels, device=device, dtype=target_dtype)
+    invalid = (target != ignore_index) & ((target < 0) | (target >= N))
+    assert invalid.sum() == (5 if target_dtype == torch.int64 else 3)
+    lse = torch.logsumexp(x, dim=-1)
+    dloss = torch.randn(M, device=device, dtype=torch.float32)
+
+    # Reference on the valid + ignored rows only (torch rejects the invalid labels).
+    w_ref = torch.rand(N, device=device, dtype=torch.float32) + 0.5 if has_weight else None
+    x_ref = x[~invalid].clone().requires_grad_(True)
+    loss_ref = F.cross_entropy(
+        x_ref, target[~invalid].long(), weight=w_ref, reduction="none", ignore_index=ignore_index
+    )
+    (dx_ref,) = torch.autograd.grad(loss_ref, x_ref, grad_outputs=dloss[~invalid])
+
+    # weight is a window into a larger buffer: weight[-1], weight[N], weight[N + 1] are the
+    # buffer's neighbours, so any out-of-bounds weight read shows up as a neighbour dependence.
+    for neighbour in [1.0, 123.0] if has_weight else [None]:
+        weight = None
+        if has_weight:
+            buf = torch.full((N + 3,), neighbour, device=device, dtype=torch.float32)
+            buf[1 : N + 1] = w_ref
+            weight = buf[1 : N + 1]
+        dx = cross_entropy_bwd(x, target, dloss, lse, weight=weight, ignore_index=ignore_index)
+        assert torch.isnan(dx[invalid]).all()
+        assert (dx[target == ignore_index] == 0).all()
+        torch.testing.assert_close(dx[~invalid], dx_ref, atol=1e-5, rtol=1e-5)
+
+        # Autograd path: the forward's NaN loss and the backward's NaN gradient agree per row.
+        x_ag = x.clone().requires_grad_(True)
+        loss = cross_entropy(
+            x_ag, target, weight=weight, reduction="none", ignore_index=ignore_index
+        )
+        assert torch.equal(torch.isnan(loss), invalid)
+        (dx_ag,) = torch.autograd.grad(loss, x_ag, grad_outputs=dloss)
+        assert torch.isnan(dx_ag[invalid]).all()
+        torch.testing.assert_close(dx_ag[~invalid], dx_ref, atol=1e-5, rtol=1e-5)

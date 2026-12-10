@@ -633,15 +633,21 @@ class CrossEntropyBackward:
         )
         copy = partial(copy_utils.copy, pred=tXpX)
 
+        # Same label encoding as the forward: compare in the label's own width (an int64 label
+        # must not be truncated first), then a single Int32 `target` (>= 0: valid in-range class,
+        # -1: ignored or OOB row -> zero grad, -2: out-of-range non-ignored class -> NaN grad,
+        # matching the forward's NaN loss). mWeight is only read for a valid class.
+        u_target_ty = Uint64 if const_expr(mTarget.element_type == Int64) else Uint32
         row = tXcX[0][0]
-        target = Int32.zero
+        target = Int32(-1)
         target_weight = Float32.zero
         if row < shape[0]:
-            target = Int32(mTarget[row])
+            target_raw = mTarget[row]
+            if target_raw != mTarget.element_type(ignore_index):
+                in_range = Boolean(u_target_ty(target_raw) < u_target_ty(shape[1]))
+                target = Int32(target_raw) if in_range else Int32(-2)
             if const_expr(mWeight is not None):
-                # Gate on target != ignore_index: ignore_index may be negative
-                # (PyTorch default -100), and indexing mWeight at that offset is OOB.
-                if target != ignore_index:
+                if target >= Int32(0):
                     target_weight = Float32(mWeight[target])
             else:
                 target_weight = 1.0
@@ -660,10 +666,11 @@ class CrossEntropyBackward:
         dloss = Float32.zero
         lse = Float32.zero
         if row < shape[0]:
-            should_ignore = Boolean(target == ignore_index)
-            # dloss is set to 0 if this index should be ignored
-            if not should_ignore:
+            # dloss stays 0 if this index should be ignored, and poisons the row if it is invalid
+            if target >= Int32(0):
                 dloss = Float32(mDLoss[row])
+            elif target == Int32(-2):
+                dloss = Float32(math.nan)
             lse = Float32(mLSE[row])
 
         log2_e = math.log2(math.e)
