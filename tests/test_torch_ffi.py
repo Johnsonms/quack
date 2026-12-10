@@ -451,6 +451,44 @@ def test_aoti_export_rmsnorm_in_process_dynamic():
             assert (ym - yref).abs().max().item() == 0.0
 
 
+def test_failed_plan_resolution_is_cached(monkeypatch):
+    """A plan whose compile raises falls back to the Python op (auto mode) and is not
+    compiled again when the same key is traced again."""
+    from quack.dsl.cpp_spec import Kernel
+    from quack.softmax import _softmax_fwd, _softmax_fwd_cpp
+
+    monkeypatch.setenv("QUACK_TORCH_FFI", "auto")
+    calls = []
+
+    def failing_compile(*key):
+        calls.append(key)
+        raise RuntimeError("compile failed on purpose")
+
+    def failing_plan(x, out):
+        plan = _softmax_fwd_cpp(x, out)
+        return Kernel(failing_compile, plan.key, plan.args, div=plan.div)
+
+    monkeypatch.setattr(_softmax_fwd, "_cpp", failing_plan)
+
+    def fn(x):
+        out = torch.empty_like(x)
+        _softmax_fwd(x, out)
+        return out
+
+    torch.manual_seed(6)
+    N = 1536  # a key no other test registers
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        for M in (32, 96):  # two traces of the same plan key
+            torch._dynamo.reset()
+            x = torch.randn(M, N, device="cuda", dtype=torch.bfloat16)
+            y = torch.compile(fn, fullgraph=True)(x)
+            torch.testing.assert_close(
+                y.float(), F.softmax(x.float(), dim=-1), atol=1e-2, rtol=1e-2
+            )
+    assert len(calls) == 1, calls
+
+
 def test_stale_nonce_rejected():
     from cutlass import BFloat16
 

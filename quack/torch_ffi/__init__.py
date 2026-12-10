@@ -430,6 +430,9 @@ def _resolve_generic_plan(
         return register_plan(compiled, recipe, cache_key=cache_key)
     except Exception as exc:
         warn_plan_fallback(getattr(compile_fn, "__qualname__", str(compile_fn)), exc)
+        # Remember the failure (auto mode; strict mode raised above), so a retrace of this
+        # key falls back at once instead of recompiling.
+        _PLAN_CACHE[cache_key] = (-1, 0)
         return (-1, 0)
 
 
