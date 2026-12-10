@@ -266,3 +266,78 @@ def test_bench_capture_tolerates_cuda_calls_from_another_thread():
     assert captured, "bench_cuda_graph_l2_rotate never entered CUDA graph capture"
     assert not errors, f"the side thread failed during graph capture: {errors[0]}"
     assert ms > 0
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="_gpu_warmup needs a GPU")
+def test_autotune_shared_tuner_across_threads():
+    """Tuners are module-level and shared by threads. A warm call on one thread
+    must not break a sweep running on another (it used to clear ``self.nargs``:
+    TypeError), and two sweeps on one tuner must run one after the other (they
+    share the per-call state on ``self``)."""
+    import threading
+
+    from quack.autotuner import Autotuner, AutotuneConfig
+
+    in_sweep, release = threading.Event(), threading.Event()
+    arrived = threading.Event()  # "other" reached the sweep lock (or, without one, its bench)
+    benched = []  # (thread name, numel) per bench
+
+    def kernel(x, block: int = 0):
+        pass
+
+    def bench(fn, quantiles=None, **kw):
+        fn()
+        name = threading.current_thread().name
+        benched.append((name, tuner.nargs["x"].numel()))
+        if name == "other":
+            arrived.set()
+        if name == "cold" and not in_sweep.is_set():
+            in_sweep.set()
+            assert release.wait(30)
+        return [1.0, 1.0, 1.0]
+
+    tuner = Autotuner(
+        kernel, key=[], configs=[AutotuneConfig(block=b) for b in (0, 1, 2)], do_bench=bench
+    )
+
+    class _SpyLock:
+        def __init__(self, lock):
+            self._lock = lock
+
+        def __enter__(self):
+            if threading.current_thread().name == "other":
+                arrived.set()
+            return self._lock.__enter__()
+
+        def __exit__(self, *exc):
+            return self._lock.__exit__(*exc)
+
+    tuner._tune_lock = _SpyLock(getattr(tuner, "_tune_lock", threading.RLock()))
+    warm_x, cold_x, other_x = (torch.empty(n, device="cuda") for n in (4, 8, 16))
+    tuner(warm_x)  # tunes the warm key on the main thread
+    benched.clear()
+    errors = []
+
+    def run(x):
+        try:
+            tuner(x)
+        except Exception as e:  # noqa: BLE001
+            errors.append(repr(e))
+
+    cold = threading.Thread(target=run, args=(cold_x,), name="cold")
+    other = threading.Thread(target=run, args=(other_x,), name="other")
+    cold.start()
+    try:
+        assert in_sweep.wait(30)
+        tuner(warm_x)  # warm call while "cold" is mid-sweep
+        other.start()  # a second sweep on the same tuner
+        assert arrived.wait(30)
+    finally:
+        release.set()
+    cold.join(30)
+    other.join(30)
+
+    assert errors == []
+    # "other" was at the lock while "cold" was mid-sweep; its sweep ran after.
+    assert benched == [("cold", 8)] * 3 + [("other", 16)] * 3
+    assert len(tuner.cache) == 3
