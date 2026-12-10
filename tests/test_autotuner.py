@@ -266,3 +266,70 @@ def test_bench_capture_tolerates_cuda_calls_from_another_thread():
     assert captured, "bench_cuda_graph_l2_rotate never entered CUDA graph capture"
     assert not errors, f"the side thread failed during graph capture: {errors[0]}"
     assert ms > 0
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="_gpu_warmup needs a GPU")
+def test_autotune_failed_sweep_is_not_persisted(monkeypatch, tmp_path):
+    """A config that fails in one sweep (inf timing, e.g. a transient OOM) must not
+    pin the pick for later processes: the sweep is not written to the disk cache,
+    and a cached file holding an inf timing (written by older versions) is a miss."""
+    import json
+
+    from quack.autotuner import Autotuner, AutotuneConfig
+
+    monkeypatch.setenv("QUACK_AUTOTUNE_CACHE_DIR", str(tmp_path))
+    monkeypatch.delenv("QUACK_FORCE_CACHE_UPDATE", raising=False)
+    state = {"fail": True, "benched": []}
+
+    def kernel(x, block: int = 0):
+        if block == 0 and state["fail"]:
+            raise RuntimeError("CUDA out of memory (transient)")
+
+    def bench(fn, quantiles=None, **kw):
+        fn()  # raises for the failing config; _bench turns that into inf
+        block = state["current"]
+        state["benched"].append(block)
+        return [1.0 if block == 0 else 2.0] * 3  # block=0 is the fast one
+
+    def new_tuner():  # a fresh instance stands in for a new process
+        tuner = Autotuner(
+            kernel,
+            key=[],
+            configs=[AutotuneConfig(block=b) for b in (0, 1)],
+            do_bench=bench,
+            cache_results=True,
+        )
+        orig = tuner._bench
+
+        def tracked(*args, config, **kwargs):
+            state["current"] = config.kwargs["block"]
+            return orig(*args, config=config, **kwargs)
+
+        tuner._bench = tracked
+        return tuner
+
+    def best(tuner):
+        return tuner.cache[next(iter(tuner.cache))].kwargs["block"]
+
+    x = torch.empty(4, device="cuda")
+    first = new_tuner()
+    first(x)
+    assert best(first) == 1  # block=0 failed in this sweep
+    assert not list(tmp_path.rglob("*.autotune.json"))
+
+    state["fail"], state["benched"] = False, []
+    second = new_tuner()
+    second(x)
+    assert state["benched"] == [0, 1]  # benched again, not loaded
+    assert best(second) == 0
+    (path,) = tmp_path.rglob("*.autotune.json")
+
+    # A cache file written with a failed config (older versions) is a miss.
+    data = json.loads(path.read_text())
+    data["configs_timings"][0][1] = [float("inf")] * 3
+    path.write_text(json.dumps(data))
+    state["benched"] = []
+    third = new_tuner()
+    third(x)
+    assert state["benched"] == [0, 1] and best(third) == 0
+    assert json.loads(path.read_text())["configs_timings"][0][1] == [1.0] * 3

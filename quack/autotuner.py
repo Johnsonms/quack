@@ -93,6 +93,13 @@ class FileCacheManager:
         return filepath
 
 
+def _has_failed(timings):
+    """True if any config's bench failed (``_bench`` gives failures an inf timing)."""
+    return any(
+        (t[0] if isinstance(t, (list, tuple)) else t) == float("inf") for t in timings.values()
+    )
+
+
 def _base32(key):
     # Assume key is a hex string.
     return base64.b32encode(bytes.fromhex(key)).decode("utf-8").rstrip("=")
@@ -313,13 +320,19 @@ class Autotuner:
             str2config = {s: c for s, c in zip(config_str_list, configs)}
             with open(path, "r") as cached_configs:
                 timings = json.load(cached_configs)["configs_timings"]
-                timings = {str2config[config]: timing for config, timing in timings}
+            timings = {str2config[config]: timing for config, timing in timings}
+            # A file with failed configs (older versions wrote them) is a miss.
+            if not _has_failed(timings):
                 self.cache[tuning_key] = builtins.min(timings, key=timings.get)
                 self.configs_timings = timings
                 self.bench_time = 0
-            return
+                return
 
         bench_fn()
+        # A failure can be transient (e.g. another process holding the memory):
+        # keep the pick for this process only, so the next process benches again.
+        if _has_failed(self.configs_timings):
+            return
         cache.put(
             json.dumps(
                 {
