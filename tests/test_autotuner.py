@@ -341,3 +341,36 @@ def test_autotune_shared_tuner_across_threads():
     # "other" was at the lock while "cold" was mid-sweep; its sweep ran after.
     assert benched == [("cold", 8)] * 3 + [("other", 16)] * 3
     assert len(tuner.cache) == 3
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs two visible GPUs")
+def test_autotune_sweep_runs_on_the_inputs_device(monkeypatch):
+    """Warm-up, L2 sizing, capture and timing use the current device. With inputs
+    on cuda:1 and cuda:0 current, the sweep timed nothing (every candidate about
+    0.05 us on a 29 us GEMM) and kept an arbitrary pick: it must run on cuda:1."""
+    import quack.autotuner as at
+    from quack.autotuner import Autotuner, AutotuneConfig
+
+    seen = []
+    warmup = at.gpu_thermal_warmup
+    monkeypatch.setattr(
+        at,
+        "gpu_thermal_warmup",
+        lambda *a, **k: (seen.append(("warmup", torch.cuda.current_device())), warmup(*a, **k)),
+    )
+
+    def kernel(x, block: int = 0):
+        seen.append(("kernel", torch.cuda.current_device()))
+
+    def bench(fn, quantiles=None, **kw):
+        fn()
+        return [1.0, 1.0, 1.0]
+
+    tuner = Autotuner(
+        kernel, key=[], configs=[AutotuneConfig(block=b) for b in (0, 1)], do_bench=bench
+    )
+    with torch.cuda.device(0):
+        tuner(torch.empty(4, device="cuda:1"))
+        assert torch.cuda.current_device() == 0  # restored after the sweep
+    assert seen[0] == ("warmup", 1)
+    assert {d for what, d in seen[1:-1]} == {1}  # every bench ran on cuda:1
