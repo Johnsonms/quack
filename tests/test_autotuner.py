@@ -266,3 +266,58 @@ def test_bench_capture_tolerates_cuda_calls_from_another_thread():
     assert captured, "bench_cuda_graph_l2_rotate never entered CUDA graph capture"
     assert not errors, f"the side thread failed during graph capture: {errors[0]}"
     assert ms > 0
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="_gpu_warmup needs a GPU")
+def test_autotune_shared_tuner_across_threads():
+    """Tuners are module-level and shared by threads. A warm call on one thread
+    must not break a sweep running on another (it used to clear ``self.nargs``:
+    TypeError), and two sweeps on one tuner must not interleave (they share the
+    per-call state on ``self``)."""
+    import threading
+
+    from quack.autotuner import Autotuner, AutotuneConfig
+
+    in_sweep, release = threading.Event(), threading.Event()
+    benched = []  # (thread name, numel) per bench
+
+    def kernel(x, block: int = 0):
+        pass
+
+    def bench(fn, quantiles=None, **kw):
+        fn()
+        name = threading.current_thread().name
+        benched.append((name, tuner.nargs["x"].numel()))
+        if name == "cold" and not in_sweep.is_set():
+            in_sweep.set()
+            assert release.wait(30)
+        return [1.0, 1.0, 1.0]
+
+    tuner = Autotuner(
+        kernel, key=[], configs=[AutotuneConfig(block=b) for b in (0, 1, 2)], do_bench=bench
+    )
+    warm_x, cold_x, other_x = (torch.empty(n, device="cuda") for n in (4, 8, 16))
+    tuner(warm_x)  # tunes the warm key on the main thread
+    benched.clear()
+    errors = []
+
+    def run(x):
+        try:
+            tuner(x)
+        except Exception as e:  # noqa: BLE001
+            errors.append(repr(e))
+
+    cold = threading.Thread(target=run, args=(cold_x,), name="cold")
+    other = threading.Thread(target=run, args=(other_x,), name="other")
+    cold.start()
+    assert in_sweep.wait(30)
+    tuner(warm_x)  # warm call while "cold" is mid-sweep
+    other.start()  # a second sweep on the same tuner
+    other.join(0.5)
+    release.set()
+    cold.join(30)
+    other.join(30)
+
+    assert errors == []
+    assert benched == [("cold", 8)] * 3 + [("other", 16)] * 3  # one sweep after the other
+    assert len(tuner.cache) == 3
