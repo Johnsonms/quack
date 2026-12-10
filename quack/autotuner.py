@@ -157,6 +157,7 @@ class Autotuner:
         self.keys = key
         self.extra_key_fn = extra_key_fn
         self.cache: Dict[Tuple, AutotuneConfig] = {}
+        self._sweep_oom = False
         self._tune_lock = threading.RLock()  # reentrant: a tuned fn may call its tuner
         self.arg_names = list(signature.parameters.keys())
         self._arg_name_set = frozenset(self.arg_names)
@@ -262,6 +263,7 @@ class Autotuner:
                 # overflow, kernel launch errors, OOM). Programming errors
                 # (TypeError, AssertionError, ValueError from conflict check
                 # above) propagate so the user sees them.
+                self._sweep_oom |= isinstance(e, (torch.cuda.OutOfMemoryError, MemoryError))
                 if verbose:
                     print(f"Autotuning failed with {type(e).__name__}: {e}")
                 return [float("inf"), float("inf"), float("inf")]
@@ -292,6 +294,7 @@ class Autotuner:
         try:
             return self.do_bench(kernel_call, quantiles=(0.5, 0.2, 0.8))
         except Exception as e:
+            self._sweep_oom |= isinstance(e, (torch.cuda.OutOfMemoryError, MemoryError))
             if verbose:
                 print(f"Autotuning failed with {e}")
             return [float("inf"), float("inf"), float("inf")]
@@ -322,6 +325,10 @@ class Autotuner:
             return
 
         bench_fn()
+        # Out of memory depends on what else held the memory at the time: keep
+        # that sweep's pick for this process only.
+        if self._sweep_oom:
+            return
         cache.put(
             json.dumps(
                 {
@@ -391,6 +398,7 @@ class Autotuner:
                     if key not in self.cache:
                         self.nargs = dict(zip(self.arg_names, args))
                         used_cached_result = False
+                        self._sweep_oom = False
                         pruned_configs = self.prune_configs(kwargs)
 
                         @torch.compiler.disable  # Don't want any tracing here
