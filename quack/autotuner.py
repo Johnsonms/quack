@@ -94,6 +94,10 @@ class FileCacheManager:
         return filepath
 
 
+# Out-of-memory is the one bench failure that is not a property of the config.
+_OOM_ERRORS = (torch.cuda.OutOfMemoryError, MemoryError)
+
+
 def _base32(key):
     # Assume key is a hex string.
     return base64.b32encode(bytes.fromhex(key)).decode("utf-8").rstrip("=")
@@ -158,6 +162,7 @@ class Autotuner:
         self.extra_key_fn = extra_key_fn
         self.cache: Dict[Tuple, AutotuneConfig] = {}
         self._tune_lock = threading.RLock()
+        self._sweep_oom = False
         self.arg_names = list(signature.parameters.keys())
         self._arg_name_set = frozenset(self.arg_names)
         self._key_positions = [
@@ -262,6 +267,7 @@ class Autotuner:
                 # overflow, kernel launch errors, OOM). Programming errors
                 # (TypeError, AssertionError, ValueError from conflict check
                 # above) propagate so the user sees them.
+                self._sweep_oom |= isinstance(e, _OOM_ERRORS)
                 if verbose:
                     print(f"Autotuning failed with {type(e).__name__}: {e}")
                 return [float("inf"), float("inf"), float("inf")]
@@ -292,6 +298,7 @@ class Autotuner:
         try:
             return self.do_bench(kernel_call, quantiles=(0.5, 0.2, 0.8))
         except Exception as e:
+            self._sweep_oom |= isinstance(e, _OOM_ERRORS)
             if verbose:
                 print(f"Autotuning failed with {e}")
             return [float("inf"), float("inf"), float("inf")]
@@ -322,6 +329,10 @@ class Autotuner:
             return
 
         bench_fn()
+        # An out-of-memory failure depends on what else holds the memory at the
+        # time: keep that sweep's pick for this process only.
+        if self._sweep_oom:
+            return
         cache.put(
             json.dumps(
                 {
@@ -408,6 +419,7 @@ class Autotuner:
         if key in self.cache:
             return False
         self.nargs = dict(zip(self.arg_names, args))
+        self._sweep_oom = False
         try:
             pruned_configs = self.prune_configs(kwargs)
 

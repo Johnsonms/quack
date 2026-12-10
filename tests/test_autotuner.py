@@ -341,3 +341,49 @@ def test_autotune_shared_tuner_across_threads():
     # "other" was at the lock while "cold" was mid-sweep; its sweep ran after.
     assert benched == [("cold", 8)] * 3 + [("other", 16)] * 3
     assert len(tuner.cache) == 3
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="_gpu_warmup needs a GPU")
+def test_autotune_oom_sweep_is_not_persisted(monkeypatch, tmp_path):
+    """A sweep in which a config ran out of memory (another process may have held
+    it) is used by this process only, so the next process benches again. A config
+    that fails by design (any other error) still gives a persisted sweep."""
+    from quack.autotuner import Autotuner, AutotuneConfig
+
+    monkeypatch.setenv("QUACK_AUTOTUNE_CACHE_DIR", str(tmp_path))
+    monkeypatch.delenv("QUACK_FORCE_CACHE_UPDATE", raising=False)
+    state = {"error": None, "benched": []}
+
+    def kernel(x, block: int = 0):
+        if block == 0 and state["error"] is not None:
+            raise state["error"]
+
+    def run_sweep(error):  # a fresh tuner stands in for a new process
+        state["error"], state["benched"] = error, []
+
+        def bench(fn, quantiles=None, **kw):
+            fn()
+            state["benched"].append(tuner.nargs is not None)
+            return [1.0 if len(state["benched"]) == 1 else 2.0] * 3  # block=0 is the fast one
+
+        tuner = Autotuner(
+            kernel,
+            key=[],
+            configs=[AutotuneConfig(block=b) for b in (0, 1)],
+            do_bench=bench,
+            cache_results=True,
+        )
+        tuner(torch.empty(4, device="cuda"))
+        return tuner.cache[next(iter(tuner.cache))].kwargs["block"], len(state["benched"])
+
+    files = lambda: list(tmp_path.rglob("*.autotune.json"))  # noqa: E731
+
+    assert run_sweep(torch.cuda.OutOfMemoryError("CUDA out of memory")) == (1, 1)
+    assert not files()  # the OOM sweep was not written
+    assert run_sweep(None) == (0, 2)  # benched again, block=0 wins
+    assert len(files()) == 1
+
+    files()[0].unlink()
+    assert run_sweep(RuntimeError("smem overflow")) == (1, 1)
+    assert len(files()) == 1  # a by-design failure is persisted ...
+    assert run_sweep(None) == (1, 0)  # ... and loaded without a sweep
