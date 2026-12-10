@@ -1330,3 +1330,86 @@ def test_softmax_bwd_smem_overflow_declines_cpp_compile(monkeypatch):
     torch.testing.assert_close(
         out.sum(dim=-1), torch.ones(2, device=x.device, dtype=torch.float32), atol=1e-4, rtol=1e-4
     )
+
+
+def test_bridge_concurrent_threads_own_streams():
+    """Several threads launch the same compiled bridge plan at once, each on its own stream.
+    Each input is written on the thread's stream behind a GPU sleep, so a launch that is not
+    bound to the caller's current stream reads stale input; every result must match."""
+    import threading
+
+    N, iters, nthreads = 4096, 20, 4
+
+    def fn(x):
+        return softmax(x)
+
+    x0 = torch.randn(64, N, device="cuda", dtype=torch.bfloat16)
+    assert any("quack_c.run_tvm_ffi_flat" in s for s in _capture_op_names(fn, x0))
+    torch._dynamo.reset()
+    c_fn = torch.compile(fn, fullgraph=True)
+    c_fn(x0)  # compile once, on the main thread
+    srcs = [torch.randn(iters, 64, N, device="cuda", dtype=torch.bfloat16) for _ in range(nthreads)]
+    torch.cuda.synchronize()
+
+    barrier = threading.Barrier(nthreads)
+    errors: list[str] = []
+
+    def worker(t):
+        try:
+            stream = torch.cuda.Stream()
+            with torch.cuda.stream(stream):
+                x = torch.zeros(64, N, device="cuda", dtype=torch.bfloat16)
+                barrier.wait()
+                for i in range(iters):
+                    torch.cuda._sleep(2_000_000)  # the input lands well after the launch is queued
+                    x.copy_(srcs[t][i])
+                    y = c_fn(x)
+                    ref = F.softmax(srcs[t][i].float(), dim=-1)
+                    err = (y.float() - ref).abs().max().item()
+                    if err > 1e-3:
+                        errors.append(f"thread {t} iter {i}: max err {err}")
+        except Exception as e:  # surface it in the main thread
+            errors.append(f"thread {t}: {type(e).__name__}: {e}")
+
+    threads = [threading.Thread(target=worker, args=(t,)) for t in range(nthreads)]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join()
+    assert not errors, errors[:5]
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs 2 GPUs")
+@pytest.mark.parametrize("backend", ["eager", "inductor"])
+def test_bridge_nonzero_device_index(backend):
+    """A bridge plan for tensors on cuda:1, called while cuda:0 is the current device, runs on
+    cuda:1 and on cuda:1's current stream, and matches the reference. backend="eager" runs
+    the traced quack_c node without Inductor's own device guard around the graph."""
+    N = 2048
+    dev = torch.device("cuda", 1)
+
+    def fn(x):
+        return softmax(x)
+
+    x = torch.randn(128, N, device=dev, dtype=torch.float16)
+    ref = F.softmax(x.float(), dim=-1)
+    assert any("quack_c.run_tvm_ffi_flat" in s for s in _capture_op_names(fn, x))
+    torch._dynamo.reset()
+    c_fn = torch.compile(fn, fullgraph=True, backend=backend)
+    torch.cuda.set_device(0)
+    y = c_fn(x)  # cuda:0 is current: the bridge must switch to the tensors' device
+    assert y.device == dev and torch.cuda.current_device() == 0
+    torch.testing.assert_close(y.float(), ref, atol=1e-3, rtol=1e-3)
+    # cuda:1's current stream is a side stream while cuda:0 is the current device: the
+    # launch must use cuda:1's current stream, where the input lands behind a GPU sleep.
+    stream = torch.cuda.Stream(device=dev)
+    xin = torch.zeros_like(x)
+    torch.cuda.synchronize(dev)
+    with torch.cuda.stream(stream):  # makes cuda:1 current, with `stream` as its stream
+        torch.cuda._sleep(2_000_000)
+        xin.copy_(x)
+        torch.cuda.set_device(0)
+        y = c_fn(xin)
+        torch.cuda.set_device(1)
+    stream.synchronize()
+    torch.testing.assert_close(y.float(), ref, atol=1e-3, rtol=1e-3)
