@@ -98,6 +98,14 @@ class FileCacheManager:
 _OOM_ERRORS = (torch.cuda.OutOfMemoryError, MemoryError)
 
 
+def _cuda_device(args, kwargs) -> Optional[torch.device]:
+    """Device of the first CUDA tensor argument, or None."""
+    for arg in (*args, *kwargs.values()):
+        if isinstance(arg, Tensor) and arg.is_cuda:
+            return arg.device
+    return None
+
+
 def _base32(key):
     # Assume key is a hex string.
     return base64.b32encode(bytes.fromhex(key)).decode("utf-8").rstrip("=")
@@ -561,10 +569,13 @@ class Autotuner:
                 self.cache[key] = builtins.min(timings, key=timings.get)
                 self.configs_timings = timings
 
-            if self.cache_results:
-                self.check_disk_cache(key, pruned_configs, benchmark)
-            else:
-                benchmark()
+            # Warm-up, L2 sizing, capture and timing all use the current device:
+            # make it the inputs' device (no-op when there is no CUDA tensor).
+            with torch.cuda.device(_cuda_device(args, kwargs)):
+                if self.cache_results:
+                    self.check_disk_cache(key, pruned_configs, benchmark)
+                else:
+                    benchmark()
         finally:
             self.nargs = None
         return True
