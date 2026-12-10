@@ -13,7 +13,7 @@ for spec in sys.argv[2:]:
         with open(f) as fi, open(os.path.join(out, rel), "w") as fo:
             for line in fi:
                 r = json.loads(line); r.pop("quack", None); fo.write(json.dumps(r) + "\n")
-        if "retime" not in rel and "locked" not in rel and "cfg_ab" not in rel:
+        if not any(s in rel for s in ("retime", "locked", "cfg_ab", "pin")):
             files.append(os.path.join(out, rel))
     if files:
         open(os.path.join(out, "summary.md"), "w").write(subprocess.run([sys.executable, os.path.join(S, "qe2_summ.py"), *files], capture_output=True, text=True).stdout)
