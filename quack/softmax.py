@@ -313,17 +313,30 @@ class SoftmaxBackward(ReductionBase):
         self._vecsize = vecsize
 
     @staticmethod
-    def _threads_per_row_for(N: int) -> int:
+    def _wide_row_sm100(arch_major: int, dtype_width: int, N: int) -> bool:
+        """SM100 16-bit power-of-two rows above 32k: one 128-thread row per CTA and
+        a wider cluster. The 256-thread row of the generic ladder is 1.2-1.5x slower
+        on B200 at these widths (N=64k: 4.2 -> 6.3 TB/s, 128k: 3.7 -> 5.1, 256k:
+        3.4 -> 4.0), see the ladder in _compute_cluster_n. Rows that are odd multiples
+        of 32k (96k, 192k) gain nothing in bf16 and lose 16-19% in fp16 under this
+        ladder, so they keep the generic one."""
+        return arch_major == 10 and dtype_width == 16 and N > 32 * 1024 and N & (N - 1) == 0
+
+    @classmethod
+    def _threads_per_row_for(cls, N: int, arch_major: int, dtype_width: int) -> int:
         for limit, threads in [(64, 8), (128, 16), (3072, 32), (6144, 64), (8192, 128)]:
             if N <= limit:
                 return threads
+        if cls._wide_row_sm100(arch_major, dtype_width, N):
+            return 128
         return 256
 
     def _threads_per_row(self):
-        return self._threads_per_row_for(self.N)
+        arch = cutlass.base_dsl.BaseDSL._get_dsl().get_arch_enum()
+        return self._threads_per_row_for(self.N, arch.major, self.dtype.width)
 
-    @staticmethod
-    def _compute_cluster_n(arch_major: int, dtype_width: int, N: int) -> int:
+    @classmethod
+    def _compute_cluster_n(cls, arch_major: int, dtype_width: int, N: int) -> int:
         # SM8x (Ampere/Ada) lacks cluster support
         if arch_major < 9:
             return 1
@@ -331,6 +344,10 @@ class SoftmaxBackward(ReductionBase):
         if arch_major == 12 and dtype_width >= 32:
             # SM12x 99 KB SMEM: fp32 bwd has 2 SMEM tensors, needs tighter clustering
             thresholds = [(8 * 1024, 1), (16 * 1024, 2), (32 * 1024, 4), (64 * 1024, 8)]
+        elif cls._wide_row_sm100(arch_major, dtype_width, N):
+            # 128 threads per row: 64k rows keep 4 CTAs (256 B/thread beats the
+            # 128 B/thread of 8 CTAs), 128k rows go straight to 16.
+            thresholds = [(64 * 1024, 4), (128 * 1024, 16)]
         else:
             thresholds = [(16 * 1024, 1), (32 * 1024, 2), (64 * 1024, 4), (128 * 1024, 8)]
         for limit, cluster in thresholds:
@@ -342,12 +359,15 @@ class SoftmaxBackward(ReductionBase):
         arch = cutlass.base_dsl.BaseDSL._get_dsl().get_arch_enum()
         self.cluster_n = self._compute_cluster_n(arch.major, self.dtype.width, self.N)
 
-    @staticmethod
-    def _num_threads_for(N: int) -> int:
+    @classmethod
+    def _num_threads_for(cls, N: int, arch_major: int, dtype_width: int) -> int:
+        if cls._wide_row_sm100(arch_major, dtype_width, N):
+            return 128
         return 128 if N <= 8192 else 256
 
     def _num_threads(self):
-        return self._num_threads_for(self.N)
+        arch = cutlass.base_dsl.BaseDSL._get_dsl().get_arch_enum()
+        return self._num_threads_for(self.N, arch.major, self.dtype.width)
 
     @classmethod
     def smem_bytes(
@@ -359,8 +379,8 @@ class SoftmaxBackward(ReductionBase):
         arch_major: int,
     ) -> int:
         """Exact per-CTA dynamic SMEM bytes allocated by ``SoftmaxBackward.kernel``."""
-        tpr = cls._threads_per_row_for(N)
-        num_threads = cls._num_threads_for(N)
+        tpr = cls._threads_per_row_for(N, arch_major, dy_width)
+        num_threads = cls._num_threads_for(N, arch_major, dy_width)
         cluster_n = cls._compute_cluster_n(arch_major, dy_width, N)
         cluster_n = min(cluster_n, max(1, (N // vecsize) // tpr))
         num_blocks_N = (N // vecsize + tpr * cluster_n - 1) // (tpr * cluster_n)
