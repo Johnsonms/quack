@@ -279,12 +279,18 @@ def _sidecar_import_env():
     from multiprocessing.process import ORIGINAL_DIR
 
     saved = {k: os.environ.get(k) for k in ("PYTHONPATH", "PYTHONSAFEPATH")}
-    # The parent's sys.path in order. '' and relative entries are resolved
-    # against the cwd saved when multiprocessing was imported, as CPython's own
-    # fix does (gh-117378), not the cwd at submit time, which may have moved.
+    # The parent's sys.path in order. CPython's fix (gh-117378) replaces the ''
+    # entry with ORIGINAL_DIR, the cwd saved when multiprocessing was imported;
+    # we resolve every relative entry against it, not against the cwd at submit
+    # time, which may have moved. ORIGINAL_DIR is None if getcwd() failed then:
+    # relative entries are skipped.
     entries = []
     for entry in sys.path:
-        entry = os.path.abspath(os.path.join(ORIGINAL_DIR, entry))
+        if not os.path.isabs(entry):
+            if ORIGINAL_DIR is None:
+                continue
+            entry = os.path.join(ORIGINAL_DIR, entry)
+        entry = os.path.abspath(entry)
         if entry not in entries:
             entries.append(entry)
     pkg_parent = os.path.dirname(_submitter_pkg_dir())
