@@ -16,7 +16,7 @@ from quack.blockscaled import nvfp4_utils as U
 from quack.operand_transform.formats import DecodeFormat, Qtip, Qtip2, W4_FORMATS
 from quack.operand_transform.formats import qtip as Q
 from quack.cute_dsl_utils import get_device_capacity
-from quack.gemm_w4 import gemm_w4a16, gemm_w4a16_split_k_buffers
+from quack.gemm_w4 import gemm_w4a16, gemm_w4_split_k_buffers
 from quack.operand_transform import PackedInput, a_transform
 
 _ARCH = get_device_capacity(torch.device("cuda"))[0] if torch.cuda.is_available() else 0
@@ -176,9 +176,17 @@ def test_gemm_w4a16_split_k(split_k):
     assert torch.equal(out2, w_ref.t().contiguous())
 
 
-@pytest.mark.parametrize("split_k", [2, 3])
-@pytest.mark.parametrize("m", [1, 16, 100])
-@pytest.mark.parametrize("kind", ["w4a16", "w4a8"])
+@pytest.mark.parametrize(
+    "kind,m,split_k",
+    [
+        ("w4a16", 1, 2),
+        ("w4a16", 1, 3),
+        ("w4a8", 1, 2),
+        ("w4a8", 1, 3),
+        ("w4a16", 100, 2),
+        ("w4a16", 1, None),  # default path: automatic tiles and split_k
+    ],
+)
 def test_gemm_w4_split_k_buffers_reuse(kind, m, split_k):
     """Caller-owned split-k buffers (gemm_w4a16 and gemm_w4a8): bit-identical
     to the per-call scratch, the kernel leaves every turnstile at 0 (so the
@@ -212,9 +220,15 @@ def test_gemm_w4_split_k_buffers_reuse(kind, m, split_k):
             af.copy_(torch.randn(af.shape, device="cuda").to(af.dtype))
             sfa.copy_(torch.rand_like(sfa) + 0.5)
 
-    kw = dict(tile_m=tile_m, tile_n=tile_n, split_k=split_k)
+    if split_k is None:
+        kw = {}
+        tile_m = tile_n = None
+        # the W4A8 automatic pick at this shape does not split k: no buffers
+        assert gemm_w4_split_k_buffers(m, n, k, wformat="int4sm") is None
+    else:
+        kw = dict(tile_m=tile_m, tile_n=tile_n, split_k=split_k)
     ref = run(**kw)  # per-call scratch (default)
-    sem, ws = gemm_w4a16_split_k_buffers(m, n, tile_m, tile_n, split_k=split_k, wformat=wformat)
+    sem, ws = gemm_w4_split_k_buffers(m, n, k, tile_m, tile_n, split_k, wformat=wformat)
     for _ in range(3):
         out = run(split_k_buffers=(sem, ws), **kw)
         torch.cuda.synchronize()

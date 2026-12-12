@@ -85,12 +85,12 @@ def gemm_w4a16(
     """W4A16 GEMM: ``act @ dequant(blob).T`` with the weight decoded in registers.
 
     ``split_k_buffers``: optional caller-owned ``(semaphore, workspace)`` for
-    split_k > 1, from :func:`gemm_w4a16_split_k_buffers`. By default each call
+    split_k > 1, from :func:`gemm_w4_split_k_buffers`. By default each call
     allocates fresh scratch and zeroes the turnstiles (stream-safe, but one
     extra fill kernel per call). The serial split-k kernel leaves every
     turnstile back at 0, so a buffer zeroed once can be reused across calls and
-    CUDA-graph replays; the caller must not use one buffer on two streams at
-    the same time.
+    CUDA-graph replays. The buffers must outlive any graph that captured them
+    and must not be used on two streams at the same time.
     """
     if isinstance(blob, PackedWeight):
         if sf is None:
@@ -101,8 +101,8 @@ def gemm_w4a16(
         blob = blob.blob
     fmt = decode_format(wformat)
     # Warm fast path: single metadata key -> 0 view ops, 1 launch_gemm call.
-    # Split-K scratch is allocated per invocation so concurrent CUDA streams never
-    # share live turnstiles or partials.
+    # Split-K scratch is allocated per invocation (so concurrent CUDA streams never
+    # share live turnstiles or partials) unless the caller passes split_k_buffers.
     fast_key = (
         act.device,
         tensor_key(act),
@@ -143,30 +143,14 @@ def gemm_w4a16(
     assert kt * tk == k, f"K mismatch: act K={k}, blob K={kt * tk}"
     if n_out is None:
         n_out = n_full
-    cap = get_device_capacity(act.device)[0]
-    auto_tm, auto_tn, auto_sk = _pick_w4_cfg(
-        m_act,
-        n_full,
-        k // tk,
-        sm120=cap == 12,
-        device=act.device,
+    tile_m, tile_n, split_k = _w4a16_cfg(
+        m_act, n_full, k // tk, tile_m, tile_n, split_k, act.device
     )
-    if tile_m is None and tile_n is None and split_k is None:
-        tile_m, tile_n, split_k = auto_tm, auto_tn, auto_sk
-    if tile_m is None:
-        tile_m = auto_tm
-    if tile_n is None:
-        tile_n = auto_tn
     if out is None:
         out = torch.empty(m_act, n_full, dtype=torch.bfloat16, device=act.device)
     else:
         assert out.shape == (m_act, n_out) and out.dtype == torch.bfloat16
         assert n_out == n_full, "padded N requires an internally allocated out"
-
-    if split_k is None:
-        # Explicitly-tiled callers get the plain grid-starvation rule.
-        n_ctas = (n_full // tile_m) * ((m_act + tile_n - 1) // tile_n)
-        split_k = 2 if (n_ctas < 128 and k // tk >= 32) else 1
 
     # out crosses caller-oriented (M_act, N_full) row-major; the trace relabels
     # it to the kernel's (N_full, M_act) m-major D (cd_transposed).
@@ -193,34 +177,73 @@ def gemm_w4a16(
     return out
 
 
-def gemm_w4a16_split_k_buffers(
+def _w4a16_cfg(m_act, n_full, k_tiles, tile_m, tile_n, split_k, device):
+    """(tile_m, tile_n, split_k) gemm_w4a16 runs with; None = automatic."""
+    cap = get_device_capacity(device)[0]
+    auto_tm, auto_tn, auto_sk = _pick_w4_cfg(m_act, n_full, k_tiles, sm120=cap == 12, device=device)
+    if tile_m is None and tile_n is None and split_k is None:
+        return auto_tm, auto_tn, auto_sk
+    tile_m = auto_tm if tile_m is None else tile_m
+    tile_n = auto_tn if tile_n is None else tile_n
+    if split_k is None:
+        # Explicitly-tiled callers get the plain grid-starvation rule.
+        n_ctas = (n_full // tile_m) * ((m_act + tile_n - 1) // tile_n)
+        split_k = 2 if (n_ctas < 128 and k_tiles >= 32) else 1
+    return tile_m, tile_n, split_k
+
+
+def _w4a8_cfg(m_act, n_full, k_tiles, folded, tile_m, tile_n, split_k):
+    """(tile_m, tile_n, split_k) gemm_w4a8 runs with; None = automatic."""
+    if folded and m_act > 128:
+        # no promote -> no doubled accumulator: the W4A16 coverage rule holds
+        # (tile_n 256 prefill); decode shapes stay on the measured 64-row
+        # occupancy-2 rule below — both W4A8 variants are weight-BW-bound
+        # there and 128-row tiles + split-k lose the same way
+        auto_tm, auto_tn, auto_sk = _pick_w4_cfg(m_act, n_full, k_tiles)
+    else:
+        auto_tm, auto_tn, auto_sk = _pick_w4a8_cfg(m_act, n_full)
+    tile_m = auto_tm if tile_m is None else tile_m
+    tile_n = auto_tn if tile_n is None else tile_n
+    if split_k is None:
+        split_k = auto_sk if (tile_m, tile_n) == (auto_tm, auto_tn) else 1
+    return tile_m, tile_n, split_k
+
+
+def gemm_w4_split_k_buffers(
     m: int,
     n_full: int,
-    tile_m: int,
-    tile_n: int,
+    k: int,
+    tile_m: Optional[int] = None,
+    tile_n: Optional[int] = None,
+    split_k: Optional[int] = None,
     cluster_n: int = 1,
     device=None,
-    split_k: int = 2,
     wformat="qtip2s",
-) -> tuple[Tensor, Tensor]:
-    """Zeroed ``(semaphore, workspace)`` for reuse via ``gemm_w4a16(...,
+) -> Optional[tuple[Tensor, Tensor]]:
+    """Zeroed ``(semaphore, workspace)`` for ``gemm_w4a16`` / ``gemm_w4a8(...,
     split_k_buffers=)`` at activation rows ``m``, padded weight rows ``n_full``
-    and the given explicit tiles (pass the same tile_m / tile_n / cluster_n /
-    split_k / wformat to every call that uses them). Serves :func:`gemm_w4a8`
-    too (pass its W4A8 ``wformat``). One buffer per (m, shape, tiles); single
-    stream at a time."""
+    and reduction ``k``. Pass the same tile_m / tile_n / split_k / cluster_n /
+    wformat as the calls (None = the same automatic pick they make). Returns
+    None when that config does not split k. One buffer per (m, shape, config);
+    it must outlive any graph that captured it and serve one stream at a time."""
     device = torch.device("cuda") if device is None else torch.device(device)
+    fmt = decode_format(wformat)
+    if fmt.mma_dtype.width == 8:
+        cfg = _w4a8_cfg(m, n_full, k // 128, not fmt.promote, tile_m, tile_n, split_k)
+    else:
+        cfg = _w4a16_cfg(m, n_full, k // fmt.tile_k, tile_m, tile_n, split_k, device)
+    tile_m, tile_n, split_k = cfg
+    if split_k <= 1:
+        return None
     # Only the shape/dtype/device of D are read: a stride-0 view allocates nothing.
     # D is the caller-oriented (m, n_full) output the kernel sees transposed.
     D = torch.empty(1, dtype=torch.bfloat16, device=device).expand(m, n_full)
     # Same one-wave residency as the per-call scratch (run_gemm_epi_plan), so the
     # workspace size selects the same commit protocol (sliced vs turnstile).
     cap = get_device_capacity(device)
-    occupancy = as_transform_mod(decode_format(wformat)).target_occupancy(cap[0], tile_m, tile_n)
+    occupancy = as_transform_mod(fmt).target_occupancy(cap[0], tile_m, tile_n)
     max_resident_ctas = (
-        get_max_active_clusters(cluster_n, device_capacity=cap, device_id=device.index or 0)
-        * cluster_n
-        * occupancy
+        get_max_active_clusters(cluster_n, device_capacity=cap) * cluster_n * occupancy
     )
     return alloc_split_k_kernel_buffers(
         D,
@@ -278,7 +301,7 @@ def gemm_w4a8(
     """W4A8: sign-magnitude int4-g128 weights x e4m3 per-token activations.
 
     ``split_k_buffers``: as for :func:`gemm_w4a16` (allocate with
-    :func:`gemm_w4a16_split_k_buffers` and this call's ``wformat``).
+    :func:`gemm_w4_split_k_buffers` and this call's ``wformat``).
 
     wformat "int4sm" (exact): fp32 promotion per k-tile — no weight
     requantization; the only losses are the activation e4m3 cast and the fp8
@@ -308,20 +331,7 @@ def gemm_w4a8(
     assert kt * 128 == k, f"K mismatch: act K={k}, blob K={kt * 128}"
     if n_out is None:
         n_out = n_full
-    if folded and m_act > 128:
-        # no promote -> no doubled accumulator: the W4A16 coverage rule holds
-        # (tile_n 256 prefill); decode shapes stay on the measured 64-row
-        # occupancy-2 rule below — both W4A8 variants are weight-BW-bound
-        # there and 128-row tiles + split-k lose the same way
-        auto_tm, auto_tn, auto_sk = _pick_w4_cfg(m_act, n_full, k // 128)
-    else:
-        auto_tm, auto_tn, auto_sk = _pick_w4a8_cfg(m_act, n_full)
-    if tile_m is None:
-        tile_m = auto_tm
-    if tile_n is None:
-        tile_n = auto_tn
-    if split_k is None:
-        split_k = auto_sk if (tile_m, tile_n) == (auto_tm, auto_tn) else 1
+    tile_m, tile_n, split_k = _w4a8_cfg(m_act, n_full, k // 128, folded, tile_m, tile_n, split_k)
     if out is None:
         out = torch.empty(m_act, n_full, dtype=torch.bfloat16, device=act.device)
     else:
