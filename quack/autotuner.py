@@ -115,6 +115,35 @@ def _gpu_warmup(duration_ms=200):
     gpu_thermal_warmup(duration_ms / 1000.0)
 
 
+class _OutOfMemoryTimings(list):
+    """The ``inf`` timings of a candidate whose bench ran out of memory. That depends on what
+    else held the memory at the time, so a sweep with one is not written to the disk cache."""
+
+
+def _is_cuda_oom(e: BaseException) -> bool:
+    """Whether ``e`` is a CUDA out-of-memory error. Also the rule of the test suite's
+    OOM retry (tests/conftest.py), so both agree on what counts."""
+    if isinstance(e, torch.OutOfMemoryError):
+        return True
+    if isinstance(e, RuntimeError) and "out of memory" in str(e).lower():
+        return True
+    # Kernel-side allocations fail outside torch's allocator. cutlass-dsl >= 4.8
+    # reports them as CUDADialectError ("cudaErrorMemoryAllocation ... CUDA out of
+    # memory error"), which derives from Exception, not RuntimeError. Match that
+    # class by name (no cutlass import here) rather than any exception whose text
+    # mentions memory, so e.g. an AssertionError quoting captured output is not
+    # counted as out of memory.
+    if any(c.__name__ in ("CUDADialectError", "DSLCudaRuntimeError") for c in type(e).__mro__):
+        return "out of memory" in str(e).lower()
+    return False
+
+
+def _failed_timings(e: BaseException) -> list:
+    inf = [float("inf"), float("inf"), float("inf")]
+    oom = isinstance(e, MemoryError) or _is_cuda_oom(e)
+    return _OutOfMemoryTimings(inf) if oom else inf
+
+
 def _call_on_device(device, fn, *args, **kwargs):
     """Run ``fn(*args, **kwargs)`` with ``device`` as the current CUDA device.
 
@@ -276,7 +305,7 @@ class Autotuner:
                 # above) propagate so the user sees them.
                 if verbose:
                     print(f"Autotuning failed with {type(e).__name__}: {e}")
-                return [float("inf"), float("inf"), float("inf")]
+                return _failed_timings(e)
 
         # Legacy path: triton.testing.do_bench or user-supplied do_bench.
         # Used when (a) a custom do_bench was passed via the decorator's
@@ -306,7 +335,7 @@ class Autotuner:
         except Exception as e:
             if verbose:
                 print(f"Autotuning failed with {e}")
-            return [float("inf"), float("inf"), float("inf")]
+            return _failed_timings(e)
 
     @torch.compiler.disable
     def check_disk_cache(self, tuning_key, configs, bench_fn):
@@ -334,6 +363,8 @@ class Autotuner:
             return
 
         bench_fn()
+        if any(isinstance(t, _OutOfMemoryTimings) for t in self.configs_timings.values()):
+            return  # this process uses the pick; the next one benches again
         cache.put(
             json.dumps(
                 {
