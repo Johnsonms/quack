@@ -120,7 +120,7 @@ class _OutOfMemoryTimings(list):
     else held the memory at the time, so a sweep with one is not written to the disk cache."""
 
 
-def is_cuda_oom(e: BaseException) -> bool:
+def _is_cuda_oom(e: BaseException) -> bool:
     """Whether ``e`` is a CUDA out-of-memory error. Also the rule of the test suite's
     OOM retry (tests/conftest.py), so both agree on what counts."""
     if isinstance(e, torch.OutOfMemoryError):
@@ -131,7 +131,8 @@ def is_cuda_oom(e: BaseException) -> bool:
     # reports them as CUDADialectError ("cudaErrorMemoryAllocation ... CUDA out of
     # memory error"), which derives from Exception, not RuntimeError. Match that
     # class by name (no cutlass import here) rather than any exception whose text
-    # mentions memory, so e.g. an AssertionError quoting captured output is not retried.
+    # mentions memory, so e.g. an AssertionError quoting captured output is not
+    # counted as out of memory.
     if any(c.__name__ in ("CUDADialectError", "DSLCudaRuntimeError") for c in type(e).__mro__):
         return "out of memory" in str(e).lower()
     return False
@@ -139,7 +140,7 @@ def is_cuda_oom(e: BaseException) -> bool:
 
 def _failed_timings(e: BaseException) -> list:
     inf = [float("inf"), float("inf"), float("inf")]
-    oom = isinstance(e, MemoryError) or is_cuda_oom(e)
+    oom = isinstance(e, MemoryError) or _is_cuda_oom(e)
     return _OutOfMemoryTimings(inf) if oom else inf
 
 

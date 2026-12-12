@@ -272,9 +272,9 @@ def through_pool(tmp_path, monkeypatch):
 
 def _is_oom(exc_type, exc_val):
     """Check if an exception is a CUDA out-of-memory error (the autotuner's rule)."""
-    from quack.autotuner import is_cuda_oom
+    from quack.autotuner import _is_cuda_oom
 
-    return isinstance(exc_val, BaseException) and is_cuda_oom(exc_val)
+    return isinstance(exc_val, BaseException) and _is_cuda_oom(exc_val)
 
 
 @pytest.hookimpl(hookwrapper=True)
