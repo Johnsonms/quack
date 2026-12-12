@@ -140,9 +140,10 @@ class Softmax(ReductionBase):
         ):
             launch_kwargs["min_blocks_per_mp"] = 3
         # The same for unclustered 128-thread 16-bit tiles of <= 64 elements per
-        # thread (N <= 8192): the subtract-before-scale exp2 argument (NaN-row
-        # fix) costs ptxas ~3 registers, 80 -> 83, which rounds up to 88 and
-        # drops occupancy from 6 to 5 CTAs/SM (+9 % at 1024 x 8192 on H100).
+        # thread (N 1-2048, 3073-4096, 6145-8192): the subtract-before-scale exp2
+        # argument (NaN-row fix) costs ptxas ~3 registers, 80 -> 83, which rounds
+        # up to 88 and drops occupancy from 6 to 5 CTAs/SM (+9 % at 1024 x 8192
+        # on H100).
         # Hinting 6 CTAs/SM holds 80 regs with zero spills.
         elif const_expr(
             num_threads == 128
