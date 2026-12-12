@@ -401,8 +401,14 @@ def test_autotune_and_bench_run_on_the_inputs_device(monkeypatch):
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.parametrize(
     "oom",
-    [torch.cuda.OutOfMemoryError("CUDA out of memory"), RuntimeError("CUDA error: out of memory")],
-    ids=["torch_oom", "runtime_error"],
+    [
+        torch.cuda.OutOfMemoryError("CUDA out of memory"),
+        RuntimeError("CUDA error: out of memory"),
+        type("CUDADialectError", (Exception,), {})(
+            "error: cudaErrorMemoryAllocation (error code: 2) \nCUDA out of memory error."
+        ),
+    ],
+    ids=["torch_oom", "runtime_error", "cuda_dialect_error"],
 )
 @pytest.mark.parametrize("l2_cold", [False, True])
 def test_autotune_oom_sweep_is_not_persisted(monkeypatch, tmp_path, l2_cold, oom):
@@ -411,6 +417,8 @@ def test_autotune_oom_sweep_is_not_persisted(monkeypatch, tmp_path, l2_cold, oom
     import quack.autotuner as at
     from quack.autotuner import Autotuner, AutotuneConfig
 
+    if l2_cold and not isinstance(oom, (RuntimeError, MemoryError)):
+        pytest.skip("the L2-cold bench catches RuntimeError and MemoryError only")
     monkeypatch.setattr(at, "_gpu_warmup", lambda *a, **k: None)
     monkeypatch.setenv("QUACK_AUTOTUNE_CACHE_DIR", str(tmp_path))
     state = {"error": None, "benched": 0}
