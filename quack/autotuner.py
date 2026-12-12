@@ -491,10 +491,12 @@ class Autotuner:
                             while queue:
                                 config = queue.popleft()
                                 sha = awaiting.get(id(config))
-                                wedged = sha is not None and time.monotonic() > deadline[id(config)]
-                                if sha is not None and not wedged:
-                                    state, _ = pool.poll(sha)
-                                    if state == "pending":
+                                wedged = False
+                                if sha is not None and pool.poll(sha)[0] == "pending":
+                                    # Judged after the poll: a job that is ready but
+                                    # revisited late (a slow bench in between) is not wedged.
+                                    wedged = time.monotonic() > deadline[id(config)]
+                                    if not wedged:
                                         queue.append(config)
                                         spins += 1
                                         if spins >= len(queue):
