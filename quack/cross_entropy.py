@@ -72,6 +72,35 @@ class CrossEntropy(ReductionBase):
                 return threads
         return 256
 
+    def _wants_three_ctas_per_sm(self, num_threads: int, tiler_mn) -> bool:
+        """Ask ptxas for 3 CTAs/SM (<= 80 registers) in the two-pass (dx) forward.
+
+        A 256-thread, 16-bit tile of <= 64 elements per thread lands at 80-97
+        registers, so 2 or 3 CTAs/SM, depending on N and on the exp2 form. Where the
+        hint pays off depends on the chip, so it is gated by measurement only (bf16,
+        M = 4096, forward with dx, hint vs none):
+        - SM90 (H100): cluster_n >= 4 gains 9-16 % at N = 65536, 128256, 131072,
+          262144 and is within 2 % at 50304, 100352, 200064; cluster_n = 2
+          (N = 32768) loses 1.4 %.
+        - SM103 (B300): gains 5-12 % at N = 32768, 128256, 262144; 65536 is flat.
+        - SM100 (B200): gains 6 % at N = 32768 and 17 % at 262144; 65536 is flat
+          and 128256 loses 3-6 %, so cluster_n = 4 and 8 are left out.
+        128-thread tiles (N <= 16384) are left out: flat on H100, 5-7 % slower on
+        B200 and B300 at N = 4096.
+        """
+        if const_expr(self.online_softmax or self.dtype.width != 16 or num_threads != 256):
+            return False
+        if const_expr(tiler_mn[0] * tiler_mn[1] > 64 * num_threads):
+            return False
+        arch = cutlass.base_dsl.BaseDSL._get_dsl().get_arch_enum()
+        if const_expr(arch.major == 9):
+            return self.cluster_n >= 4
+        if const_expr(arch.major == 10 and arch.minor == 3):
+            return True
+        if const_expr(arch.major == 10 and arch.minor == 0):
+            return self.cluster_n in (2, 16)
+        return False
+
     def _set_cluster_n(self):
         arch = cutlass.base_dsl.BaseDSL._get_dsl().get_arch_enum()
         # SM8x (Ampere/Ada) lacks cluster support
@@ -121,6 +150,9 @@ class CrossEntropy(ReductionBase):
         self._cap_cluster_n(vecsize)
         tiled_copy, tiler_mn, threads_per_row = self._get_tiled_copy(vecsize=vecsize)
         num_threads = tiled_copy.size
+        launch_kwargs = {}
+        if const_expr(self._wants_three_ctas_per_sm(num_threads, tiler_mn)):
+            launch_kwargs["min_blocks_per_mp"] = 3
         self.kernel(
             mX,
             mTarget,
@@ -139,6 +171,7 @@ class CrossEntropy(ReductionBase):
             block=[num_threads, 1, 1],
             cluster=[1, self.cluster_n, 1] if const_expr(self.cluster_n > 1) else None,
             stream=stream,
+            **launch_kwargs,
         )
 
     @cute.kernel
