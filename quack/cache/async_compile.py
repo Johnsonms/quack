@@ -520,7 +520,7 @@ class CompilePool:
 
 _active_pool: Optional[CompilePool] = None
 _suppress_depth = 0
-_wait_tls = threading.local()
+_wait_tls = threading.local()  # wait_pool depth, and pool_scope()'s temporary pool
 
 
 def should_wait_pool() -> bool:

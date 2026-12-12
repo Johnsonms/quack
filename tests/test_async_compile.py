@@ -302,10 +302,12 @@ def test_pool_scope_is_per_thread(tmp_path, monkeypatch):
     import threading
 
     import quack.cache as cache_state
+    from quack.cache import async_compile
     from quack.cache.async_compile import get_active_pool, pool_scope
 
     monkeypatch.setattr(cache_state, "CACHE_DIR", str(tmp_path))
     monkeypatch.setattr(cache_state, "CACHE_ENABLED", True)
+    monkeypatch.setattr(async_compile, "_active_pool", None)  # no session pool (--async-compile)
     entered, release, sweep_pool = threading.Event(), threading.Event(), []
 
     def sweep():
