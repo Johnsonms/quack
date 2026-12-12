@@ -266,21 +266,30 @@ def _sidecar_import_env():
     preloads: every worker compiles that source under its own fingerprint and
     every key falls back to an in-process recompile.
 
-    For the window that spawns it, PYTHONPATH starts with the directory that
-    contains the imported package (independent of the cwd, also after a
-    chdir), then the parent's absolute ``sys.path`` entries; PYTHONSAFEPATH
-    drops the implicit cwd entry. The sidecar keeps both for its lifetime and
-    forked workers inherit them. A sidecar someone else started earlier is not
-    repaired: ``_pool_initializer`` reports the mismatch instead.
+    For the window that spawns it, PYTHONPATH is the parent's ``sys.path``
+    (relative entries resolved against the cwd at multiprocessing import, so
+    a later chdir does not move them; the imported package's parent directory
+    prepended only if missing, so the standard library is never shadowed);
+    PYTHONSAFEPATH drops the implicit cwd entry. The sidecar keeps both for
+    its lifetime and forked workers inherit them. A sidecar someone else
+    started earlier is not repaired: ``_pool_initializer`` reports the
+    mismatch instead.
     """
     import sys
+    from multiprocessing.process import ORIGINAL_DIR
 
     saved = {k: os.environ.get(k) for k in ("PYTHONPATH", "PYTHONSAFEPATH")}
-    entries = [os.path.dirname(_submitter_pkg_dir())]
+    # The parent's sys.path in order. '' and relative entries are resolved
+    # against the cwd saved when multiprocessing was imported, as CPython's own
+    # fix does (gh-117378), not the cwd at submit time, which may have moved.
+    entries = []
     for entry in sys.path:
-        # '' and relative entries mean "the cwd at submit time": skip them.
-        if os.path.isabs(entry) and entry not in entries:
+        entry = os.path.abspath(os.path.join(ORIGINAL_DIR, entry))
+        if entry not in entries:
             entries.append(entry)
+    pkg_parent = os.path.dirname(_submitter_pkg_dir())
+    if pkg_parent not in entries:  # e.g. quack imported through a .pth or a loader
+        entries.insert(0, pkg_parent)
     os.environ["PYTHONPATH"] = os.pathsep.join(entries)
     os.environ["PYTHONSAFEPATH"] = "1"
     try:
