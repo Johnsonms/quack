@@ -296,6 +296,48 @@ def test_pool_worker_exports_keys_equal_in_memory_but_not_on_disk(tmp_path, monk
     assert len(list((tmp_path / _compute_source_fingerprint()).glob("*.o"))) == 2
 
 
+def test_pool_scope_is_per_thread(tmp_path, monkeypatch):
+    """pool_scope()'s temporary pool belongs to the thread that opened it. It was process-wide:
+    while one thread's Autotuner sweep held it, an unrelated cold jit_cache call on another
+    thread was shipped to it and raised CompilePending into code that does not catch it, and
+    the first sweep to finish shut down the pool another thread's sweep was still using."""
+    import threading
+
+    import quack.cache as cache_state
+    from quack.cache import async_compile
+    from quack.cache.async_compile import get_active_pool, pool_scope
+
+    monkeypatch.setattr(cache_state, "CACHE_DIR", str(tmp_path))
+    monkeypatch.setattr(cache_state, "CACHE_ENABLED", True)
+    monkeypatch.setattr(async_compile, "_active_pool", None)  # no session pool (--async-compile)
+    entered, release, sweep_pool = threading.Event(), threading.Event(), []
+
+    def sweep():
+        with pool_scope() as pool:
+            sweep_pool.append(pool)
+            entered.set()
+            release.wait(60)
+
+    other = threading.Thread(target=sweep, daemon=True)
+    other.start()
+    try:
+        assert entered.wait(60)
+        try:  # caught here: the plugin would take it for this test's own deferral and retry
+            kernel = _alias_probe_compile("other thread")
+        except CompilePending as e:
+            pytest.fail(f"another thread's pool_scope leaked into this one: {e!r}")
+        assert isinstance(kernel, _FakeKernel)  # compiled in-process
+        assert get_active_pool() is None
+        with pool_scope() as mine:
+            assert mine is not sweep_pool[0] and get_active_pool() is mine
+            release.set()
+            other.join(60)
+            assert get_active_pool() is mine  # the other scope's exit left ours alone
+    finally:
+        release.set()
+        other.join(60)
+
+
 @jit_cache
 def _held_probe_compile(release_path):
     """Compiles until ``release_path`` exists (at most 60 s), holding the key's lock."""
