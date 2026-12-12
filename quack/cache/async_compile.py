@@ -57,9 +57,9 @@ else:
 
 import cloudpickle
 
-#: How long a pool job may sit queued before anyone gives up on it: :meth:`CompilePool.wait`
-#: for a job no worker has started, and the pytest plugin's wedge deadline for a deferred test.
-POOL_WEDGE_TIMEOUT_S = 600.0
+#: How long :meth:`CompilePool.wait` waits for a worker to start a job (take the key's lock):
+#: in wait mode nothing else bounds a job stuck behind a hung but live worker.
+POOL_QUEUE_TIMEOUT_S = 600.0
 
 
 class Fallback(NamedTuple):
@@ -501,18 +501,12 @@ class CompilePool:
         }
 
     def wait(
-        self, sha: str, timeout: float = 180.0, queue_timeout: float = POOL_WEDGE_TIMEOUT_S
+        self, sha: str, timeout: float = 180.0, queue_timeout: float = POOL_QUEUE_TIMEOUT_S
     ) -> tuple[str, Optional[str]]:
-        """Block until ``sha`` leaves ``'pending'``.
-
-        ``timeout`` counts compile time only: the clock starts when the job's future is
-        running (at once for a key another process compiles, which has no local future), so
-        time spent queued behind other compiles on a busy pool does not count. A job that is
-        never started (a wedged worker holds the queue) is given up after ``queue_timeout``
-        seconds of waiting. On a process pool a future is "running" once it enters the
-        executor's call queue (up to ``max_workers + 1`` jobs ahead of the workers), so the
-        compile clock may also cover part of one earlier compile."""
-        fut = self._futures.get(sha)
+        """Block until ``sha`` leaves ``'pending'``. ``timeout`` starts once the key's flock is
+        held (jit_cache holds it for the whole compile and export), so queue time does not
+        count; a job whose lock is never taken is given up after ``queue_timeout``."""
+        lock_path = self._lock_path(sha)
         start = time.monotonic()
         deadline = None
         while True:
@@ -521,7 +515,7 @@ class CompilePool:
                 return state, err
             now = time.monotonic()
             if deadline is None:
-                if fut is None or fut.running():
+                if lock_path is None or _flock_held_exclusively(lock_path):
                     deadline = now + timeout
                 elif now - start >= queue_timeout:
                     return "failed", (
@@ -530,6 +524,13 @@ class CompilePool:
             if deadline is not None and now >= deadline:
                 return "failed", f"pool timed out: {sha[:12]} still compiling after {timeout:.0f}s"
             time.sleep(0.05)
+
+    def _lock_path(self, sha: str) -> Optional[str]:
+        """The per-key flock jit_cache takes while it compiles ``sha`` (next to its ``.o``)."""
+        if sha in self._external:
+            return self._external[sha][1]
+        request = self._requests.get(sha)
+        return None if request is None else os.path.splitext(request[1])[0] + ".lock"
 
     def shutdown(self) -> None:
         if self._own_executor:
