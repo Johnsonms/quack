@@ -130,42 +130,59 @@ def test_autotune_bench_loop_defers_and_retries(monkeypatch):
 
 
 @pytest.mark.skipif(not __import__("torch").cuda.is_available(), reason="_gpu_warmup needs a GPU")
-def test_autotune_wedged_pool_falls_back_in_process(monkeypatch):
-    """A sha that never resolves must not hang the sweep: past the attempt
-    cap the config is benched with the pool suppressed (in-process compile),
-    so autotuning always terminates.
+@pytest.mark.parametrize("wedged", [True, False], ids=["wedged", "ready_late"])
+def test_autotune_wedged_pool_falls_back_in_process(monkeypatch, wedged):
+    """A sha that never resolves must not hang the sweep: past its deadline the config is
+    benched with the pool suppressed (in-process compile), so autotuning always terminates.
+
+    ready_late: the kernel is ready when its config comes round again, but a slow bench of
+    another config has taken the sweep past the deadline. The deadline is about a job that
+    stays pending, so the retry must run with the pool active: it used to be taken for wedged
+    before it was polled, and any further cold kernel of that config compiled in-process.
     """
+    import time
+
     import quack.autotuner as at
     from quack.autotuner import Autotuner, AutotuneConfig
     from quack.cache import async_compile
     from quack.cache.async_compile import CompilePending, get_active_pool
 
-    class _WedgedPool:
-        def poll(self, sha):
-            return "pending", None  # never completes
+    class _Pool:
+        ready = False
 
-    monkeypatch.setattr(async_compile, "_active_pool", _WedgedPool())
+        def poll(self, sha):
+            return ("done" if self.ready else "pending"), None  # wedged: never completes
+
+    pool = _Pool()
+    monkeypatch.setattr(async_compile, "_active_pool", pool)
     monkeypatch.setattr(at, "_POOL_WEDGE_TIMEOUT_S", 0.2)
 
     benched = []
+    pool_on_retry = []
 
     def kernel(x, block: int = 0):
-        # Defer as long as a pool is visible; succeed once suppressed.
-        if block == 1 and get_active_pool() is not None:
-            raise CompilePending("e" * 64, "fake._compile_kernel")
+        if block == 1:
+            if get_active_pool() is not None and "deferred" not in benched:
+                benched.append("deferred")  # first visit: the cold kernel defers
+                raise CompilePending("e" * 64, "fake._compile_kernel")
+            pool_on_retry.append(get_active_pool() is not None)
+        if block == 2:
+            time.sleep(0.5)  # a slow neighbour: past block 1's deadline
+            pool.ready = not wedged
         benched.append(block)
 
     tuner = Autotuner(
         kernel,
         key=[],
-        configs=[AutotuneConfig(block=b) for b in (0, 1)],
+        configs=[AutotuneConfig(block=b) for b in (0, 1, 2)],
         do_bench=lambda fn, quantiles=None, **kw: (fn(), [1.0, 1.0, 1.0])[1],
     )
     import torch
 
     tuner(torch.empty(4, device="cuda"))
-    assert benched.count(1) == 1  # eventually ran, via suppress_pool
-    assert len(tuner.configs_timings) == 2
+    assert benched.count(1) == 1  # eventually ran
+    assert pool_on_retry == [not wedged]  # with the pool suppressed only if wedged
+    assert len(tuner.configs_timings) == 3
 
 
 @pytest.mark.skipif(not __import__("torch").cuda.is_available(), reason="requires CUDA")

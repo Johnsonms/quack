@@ -57,6 +57,10 @@ else:
 
 import cloudpickle
 
+#: How long :meth:`CompilePool.wait` waits for a worker to start a job (take the key's lock):
+#: in wait mode nothing else bounds a job stuck behind a hung but live worker.
+POOL_QUEUE_TIMEOUT_S = 600.0
+
 
 class Fallback(NamedTuple):
     """One kernel that an active pool should have compiled and did not.
@@ -496,16 +500,42 @@ class CompilePool:
             "errors": errors,
         }
 
-    def wait(self, sha: str, timeout: float = 180.0) -> tuple[str, Optional[str]]:
-        """Block until ``sha`` leaves ``'pending'`` or ``timeout`` seconds elapse."""
-        deadline = time.monotonic() + timeout
+    def wait(
+        self, sha: str, timeout: float = 180.0, queue_timeout: float = POOL_QUEUE_TIMEOUT_S
+    ) -> tuple[str, Optional[str]]:
+        """Block until ``sha`` leaves ``'pending'``. ``timeout`` starts once the key's flock is
+        held (jit_cache holds it for the whole compile and export) and stops when it is free
+        again, so queue time does not count; a job not started in ``queue_timeout`` fails."""
+        lock_path = self._lock_path(sha)
+        start = time.monotonic()
+        deadline = None
         while True:
             state, err = self.poll(sha)
             if state != "pending":
                 return state, err
-            if time.monotonic() >= deadline:
-                return "failed", f"pool timed out waiting for {sha[:12]} after {timeout:.0f}s"
+            now = time.monotonic()
+            held = lock_path is None or _flock_held_exclusively(lock_path)
+            if deadline is not None and not held:
+                # Free again while still pending: another process compiled the key and our
+                # job has not started yet, so it is back in the queue.
+                deadline, start = None, now
+            if deadline is None:
+                if held:
+                    deadline = now + timeout
+                elif now - start >= queue_timeout:
+                    return "failed", (
+                        f"pool timed out: {sha[:12]} not started after {queue_timeout:.0f}s queued"
+                    )
+            if deadline is not None and now >= deadline:
+                return "failed", f"pool timed out: {sha[:12]} still compiling after {timeout:.0f}s"
             time.sleep(0.05)
+
+    def _lock_path(self, sha: str) -> Optional[str]:
+        """The per-key flock jit_cache takes while it compiles ``sha`` (next to its ``.o``)."""
+        if sha in self._external:
+            return self._external[sha][1]
+        request = self._requests.get(sha)
+        return None if request is None else os.path.splitext(request[1])[0] + ".lock"
 
     def shutdown(self) -> None:
         if self._own_executor:

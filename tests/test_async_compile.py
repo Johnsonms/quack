@@ -12,6 +12,8 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import threading
+import time
 from collections import Counter
 from pathlib import Path
 
@@ -292,6 +294,69 @@ def test_pool_worker_exports_keys_equal_in_memory_but_not_on_disk(tmp_path, monk
         assert err is None, f"mode {mode!r}: {err}"
         assert o_path.exists()
     assert len(list((tmp_path / _compute_source_fingerprint()).glob("*.o"))) == 2
+
+
+@jit_cache
+def _held_probe_compile(release_path):
+    """Compiles until ``release_path`` exists (at most 60 s), holding the key's lock."""
+    deadline = time.monotonic() + 60
+    while not os.path.exists(release_path) and time.monotonic() < deadline:
+        time.sleep(0.01)
+    return _FakeKernel()
+
+
+def test_pool_wait_timeout_ignores_queue_time(tmp_path, monkeypatch):
+    """wait()'s timeout counts compile time only, on the real process pool. A job queued
+    behind a longer compile was reported failed after 180 s of waiting although no worker
+    had started it, and jit_cache then compiled it again in-process. A job that is never
+    started is given up after queue_timeout, one that compiles too long after timeout."""
+    import quack.cache as cache_state
+    from quack.cache.jit import FileLock, _compute_source_fingerprint, _key_to_hash
+
+    monkeypatch.setattr(cache_state, "CACHE_DIR", str(tmp_path))
+    monkeypatch.setattr(cache_state, "CACHE_ENABLED", True)
+    root = tmp_path / _compute_source_fingerprint()
+    root.mkdir(parents=True, exist_ok=True)
+    pool = CompilePool(1)
+
+    def submit(fn, arg):
+        sha = _key_to_hash((fn.__qualname__, arg))
+        assert pool.submit(sha, fn, (arg,), {}, root / f"{sha}.o")
+        return sha
+
+    def held(sha):
+        deadline = time.monotonic() + 120  # first job: the worker starts (preload) first
+        while not _flock_held_exclusively(str(root / f"{sha}.lock")):
+            assert time.monotonic() < deadline, "the worker never took the lock"
+            time.sleep(0.01)
+
+    first, second = str(tmp_path / "release1"), str(tmp_path / "release2")
+    try:
+        blocker = submit(_held_probe_compile, first)
+        queued = submit(_alias_probe_compile, "queued")
+        held(blocker)
+        threading.Timer(2.0, Path(first).touch).start()  # the compile ahead takes 2 s
+        assert pool.wait(queued, timeout=1.0) == ("done", None)
+
+        holder = submit(_held_probe_compile, second)  # holds the only worker to the end
+        starved = submit(_alias_probe_compile, "starved")
+        held(holder)
+        state, err = pool.wait(starved, timeout=0.1, queue_timeout=0.5)
+        assert state == "failed" and "not started" in err, err
+
+        # Another process compiles the same key for 0.3 s while ours is still queued: once the
+        # lock is free again the job is back on the queue clock, not on the compile clock.
+        other = FileLock(root / f"{starved}.lock", exclusive=True)
+        other.__enter__()
+        threading.Timer(0.3, other.__exit__, (None, None, None)).start()
+        state, err = pool.wait(starved, timeout=0.5, queue_timeout=1.0)
+        assert state == "failed" and "not started" in err, err
+        state, err = pool.wait(holder, timeout=0.3)
+        assert state == "failed" and "still compiling" in err, err
+    finally:
+        Path(first).touch()
+        Path(second).touch()
+        pool.shutdown()
 
 
 @jit_cache
@@ -1535,7 +1600,9 @@ def test_wait_pool_waits_without_raising_and_pool_scope_clears(monkeypatch, tmp_
             return {"submitted": len(self.submitted), "done": int(self.polls >= 2), "failed": 0}
 
         def wait(self, sha, timeout=180.0):
-            return CompilePool.wait(self, sha, timeout=timeout)
+            while (result := self.poll(sha))[0] == "pending":
+                pass
+            return result
 
     fake_pool = _FakePool()
     monkeypatch.setattr(qcache, "CACHE_ENABLED", True)
@@ -1619,7 +1686,9 @@ def test_wait_pool_foreign_flock_release_resubmits_locally(monkeypatch, tmp_path
             return True
 
         def wait(self, sha, timeout=180.0):
-            return CompilePool.wait(self, sha, timeout=timeout)
+            while (result := self.poll(sha))[0] == "pending":
+                pass
+            return result
 
     pool = _ForeignThenLocalPool()
     flock_checks = iter([True, False])
