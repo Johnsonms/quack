@@ -121,6 +121,13 @@ class CrossEntropy(ReductionBase):
         self._cap_cluster_n(vecsize)
         tiled_copy, tiler_mn, threads_per_row = self._get_tiled_copy(vecsize=vecsize)
         num_threads = tiled_copy.size
+        # 16-bit tiles of <= 64 elements per thread fit in 80 registers. Without a
+        # hint, the subtract-before-scale exp2 lets ptxas drift to 83 (two-pass
+        # forward at N = 128256: 256 threads, 3 -> 2 CTAs/SM, +19 % on H100), as
+        # in the softmax forward. Hint 768 / num_threads CTAs/SM to hold 80.
+        launch_kwargs = {}
+        if const_expr(self.dtype.width == 16 and tiler_mn[0] * tiler_mn[1] <= 64 * num_threads):
+            launch_kwargs["min_blocks_per_mp"] = 768 // num_threads
         self.kernel(
             mX,
             mTarget,
@@ -139,6 +146,7 @@ class CrossEntropy(ReductionBase):
             block=[num_threads, 1, 1],
             cluster=[1, self.cluster_n, 1] if const_expr(self.cluster_n > 1) else None,
             stream=stream,
+            **launch_kwargs,
         )
 
     @cute.kernel
@@ -258,8 +266,10 @@ class CrossEntropy(ReductionBase):
                 x = tXrX.load().to(Float32)
             log2_e = math.log2(math.e)
             max_x_safe = Float32(0.0) if max_x == -Float32.inf else max_x
-            # This uses FFMA instead of FADD then FMUL
-            exp_x = cute.math.exp2(x * log2_e - (max_x_safe * log2_e), fastmath=False)
+            # Subtract before scaling (see online_softmax_reduce): max_x * log2_e
+            # is rounded, and for a row filled with -1e10 or finfo.min that error
+            # (or the overflow to -inf) turns exp2 into inf or NaN.
+            exp_x = cute.math.exp2((x - max_x_safe) * log2_e, fastmath=False)
             denom = row_reduce(
                 exp_x,
                 cute.ReductionOp.ADD,
@@ -712,7 +722,8 @@ class CrossEntropyBackward:
             lse = Float32(mLSE[row])
 
         log2_e = math.log2(math.e)
-        probs = cute.math.exp2(x * log2_e - (lse * log2_e), fastmath=True)
+        # Subtract before scaling, as in the forward: lse * log2_e is rounded.
+        probs = cute.math.exp2((x - lse) * log2_e, fastmath=True)
         prob_shifted = probs - 1.0
         mask = cute.make_rmem_tensor_like(tXrX, Boolean)
         for i in cutlass.range(cute.size(tXcFull), unroll_full=True):
