@@ -396,3 +396,76 @@ def test_autotune_and_bench_run_on_the_inputs_device(monkeypatch):
     slow_ms, fast_ms = tuner.configs_timings[slow_cfg][0], tuner.configs_timings[fast_cfg][0]
     assert fast_ms > 1e-3 and slow_ms > 3.0 * fast_ms
     assert ms_from_dev0 > 0.5 * ms_from_dev1
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_autotune_warm_call_during_a_sweep(monkeypatch):
+    """A warm call made while a sweep is running (here: from inside its bench) used to
+    clear ``self.nargs``, and the sweep's next candidate failed with a TypeError."""
+    import quack.autotuner as at
+    from quack.autotuner import Autotuner, AutotuneConfig
+
+    monkeypatch.setattr(at, "_gpu_warmup", lambda *a, **k: None)
+    warm_x, cold_x = torch.empty(4, device="cuda"), torch.empty(8, device="cuda")
+
+    def bench(fn, quantiles=None, **kw):
+        fn()
+        if tuner.cache:  # the warm key is tuned: this is the cold sweep
+            tuner(warm_x)
+        return [1.0, 1.0, 1.0]
+
+    tuner = Autotuner(
+        lambda x, block=0: None,
+        key=[],
+        configs=[AutotuneConfig(block=b) for b in (0, 1)],
+        do_bench=bench,
+    )
+    tuner(warm_x)
+    tuner(cold_x)
+    assert len(tuner.cache) == 2
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_autotune_sweeps_on_one_tuner_do_not_interleave(monkeypatch):
+    """Two threads sweeping two keys of one tuner share its per-call state: one sweep
+    runs after the other."""
+    import threading
+
+    import quack.autotuner as at
+    from quack.autotuner import Autotuner, AutotuneConfig
+
+    monkeypatch.setattr(at, "_gpu_warmup", lambda *a, **k: None)
+    in_first, release, benched = threading.Event(), threading.Event(), []
+
+    def bench(fn, quantiles=None, **kw):
+        fn()
+        benched.append(threading.current_thread().name)
+        if not in_first.is_set():
+            in_first.set()
+            release.wait(10)
+        return [1.0, 1.0, 1.0]
+
+    tuner = Autotuner(
+        lambda x, block=0: None,
+        key=[],
+        configs=[AutotuneConfig(block=b) for b in (0, 1)],
+        do_bench=bench,
+    )
+    first, second = (
+        threading.Thread(
+            target=tuner, args=(torch.empty(n, device="cuda"),), name=name, daemon=True
+        )
+        for n, name in ((4, "first"), (8, "second"))
+    )
+    try:
+        first.start()
+        assert in_first.wait(10)
+        second.start()
+        second.join(0.2)  # time to reach the lock; the order check below holds either way
+    finally:
+        release.set()
+        for t in (first, second):
+            if t.ident is not None:  # started
+                t.join(10)
+    assert not first.is_alive() and not second.is_alive()
+    assert benched == ["first", "first", "second", "second"]
