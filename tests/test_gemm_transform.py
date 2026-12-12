@@ -827,7 +827,7 @@ def test_dropout_p_zero_and_scale_via_epi():
     A = (torch.randn(m, k, device="cuda", dtype=torch.bfloat16).abs() + 0.1) / 8
     D0 = _dropout_via_identity(A, 5, 0, 0.0)
     assert torch.equal(D0, A), "p=0 must be a bitwise passthrough"
-    # 1/(1-p) folded into the epilogue (the mainloop is mask-only); *2 is a
+    # 1/(1-p_eff) folded into the epilogue (the mainloop is mask-only); *2 is a
     # pow2 so the fused fp32 scale == scaling the masked bf16 result exactly
     from quack.epilogue.frontend import gemm_epilogue
     from quack.operand_transform import dropout_a

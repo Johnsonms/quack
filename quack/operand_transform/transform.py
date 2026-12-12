@@ -553,8 +553,10 @@ class TransformAValue(TransformA):
 
 class TransformADropout(TransformA):
     """Dropout: a philox-derived keep-mask ANDed onto the fragment. MASK-ONLY
-    — no 1/(1-p) multiply in the mainloop; fold the scale into the epilogue
-    (an alpha, or an epi-mod multiply).
+    — no multiply in the mainloop; fold the scale ``1/(1-p_eff)`` into the
+    epilogue (an alpha, or an epi-mod multiply), where
+    ``p_eff = threshold / 256 = min(round(p * 256), 255) / 256`` is the
+    quantized drop probability actually applied, not the requested p.
 
     Scheme (see quack/operand_transform/rng.py): the mask of element (m, k)
     is a pure function of (m, k, seed, offset). The quantized drop probability

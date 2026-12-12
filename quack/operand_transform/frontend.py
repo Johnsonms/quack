@@ -60,8 +60,9 @@ Two families, one decorator:
   (``host.transform_a_operand(dropout_a(p), A, {"seed": t}, tile_m)``, or
   ``TransformAOperand(A, t)`` at the direct-compile layer). The mask of
   (m, k) is a pure function of (m, k, seed, offset) — any kernel
-  regenerates it — and is split-k invariant. Mask-only: fold 1/(1-p) into
-  the epilogue.
+  regenerates it — and is split-k invariant. Mask-only: fold 1/(1-p_eff)
+  into the epilogue, where ``p_eff = min(round(p * 256), 255) / 256`` is the
+  quantized drop probability (``mod.threshold / 256``), not the requested p.
 
 * PACKED decodes (``packed=PackedInput(...)``): the fn IS the decode — the
   :meth:`~quack.operand_transform.formats.DecodeFormat.decode_k16` body,
@@ -213,7 +214,9 @@ class DropoutAMod(TransformModBase):
     """``transform_a=`` handle for dropout on A (see TransformADropout): the
     keep-mask of element (m, k) is a pure function of (m, k, seed, offset),
     reproducible by any kernel and invariant under split-k. MASK-ONLY — fold
-    1/(1-p) into the epilogue. The (2,) int64 [seed, offset] CUDA tensor is
+    1/(1-p_eff) into the epilogue, with ``p_eff = threshold / 256`` the
+    quantized drop probability (p_eff != p unless p is a multiple of 1/256;
+    p > 255/256 clamps to 255/256). The (2,) int64 [seed, offset] CUDA tensor is
     the runtime operand, riding the TransformAOperand bundle's sf slot
     (``args`` declares it so the generic host plumbing — mod.gemm unpack,
     trace fakes, plan keys — treats it like any strip operand)."""
@@ -238,7 +241,8 @@ class DropoutAMod(TransformModBase):
 
 def dropout_a(p: float, rounds: int = 7) -> DropoutAMod:
     """A ``transform_a=`` handle for dropout on A with drop probability
-    ``round(p * 256) / 256`` (mask-only; scale via the epilogue)."""
+    ``p_eff = min(round(p * 256), 255) / 256`` (mask-only; scale by
+    ``1 / (1 - p_eff)`` via the epilogue)."""
     return DropoutAMod(p, rounds)
 
 
