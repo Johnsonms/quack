@@ -474,3 +474,90 @@ def test_autotune_oom_sweep_is_not_persisted(monkeypatch, tmp_path, l2_cold, oom
     files()[0].unlink()
     assert sweep(RuntimeError("smem overflow")) == (1, 2) and len(files()) == 1  # written
     assert sweep(None) == (1, 0)  # loaded, no sweep
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("inner", ["warm", "cold"])
+def test_autotune_call_during_a_sweep(monkeypatch, inner):
+    """A call into the tuner made while it sweeps (here: from inside its bench, on the same
+    thread) used to clear ``self.nargs``, and the sweep's next candidate failed with a
+    TypeError. A cold inner call sweeps its own key and gives the outer sweep its state back."""
+    import quack.autotuner as at
+    from quack.autotuner import Autotuner, AutotuneConfig
+
+    monkeypatch.setattr(at, "_gpu_warmup", lambda *a, **k: None)
+    warm_x, cold_x, inner_x = (torch.empty(n, device="cuda") for n in (4, 8, 16))
+    nested = []
+
+    def bench(fn, quantiles=None, **kw):
+        fn()
+        if tuner.cache and not nested:  # first candidate of the outer (cold_x) sweep
+            nested.append(inner)
+            tuner(warm_x if inner == "warm" else inner_x)
+        return [1.0, 1.0, 1.0]
+
+    tuner = Autotuner(
+        lambda x, block=0: None,
+        key=[],
+        configs=[AutotuneConfig(block=b) for b in (0, 1)],
+        do_bench=bench,
+    )
+    tuner(warm_x)
+    tuner(cold_x)
+    assert nested == [inner]
+    assert len(tuner.cache) == (2 if inner == "warm" else 3)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_autotune_sweeps_on_one_tuner_do_not_interleave(monkeypatch):
+    """Two threads sweeping two keys of one tuner share its per-call state: one sweep
+    runs after the other."""
+    import threading
+
+    import quack.autotuner as at
+    from quack.autotuner import Autotuner, AutotuneConfig
+
+    monkeypatch.setattr(at, "_gpu_warmup", lambda *a, **k: None)
+    in_first, release, benched = threading.Event(), threading.Event(), []
+
+    def bench(fn, quantiles=None, **kw):
+        fn()
+        benched.append(threading.current_thread().name)
+        if not in_first.is_set():
+            in_first.set()
+            release.wait(10)
+        return [1.0, 1.0, 1.0]
+
+    tuner = Autotuner(
+        lambda x, block=0: None,
+        key=[],
+        configs=[AutotuneConfig(block=b) for b in (0, 1)],
+        do_bench=bench,
+    )
+    errors = []
+
+    def sweep(x):
+        try:
+            tuner(x)
+        except BaseException as e:  # a thread's exception does not reach pytest by itself
+            errors.append(e)
+
+    first, second = (
+        threading.Thread(
+            target=sweep, args=(torch.empty(n, device="cuda"),), name=name, daemon=True
+        )
+        for n, name in ((4, "first"), (8, "second"))
+    )
+    try:
+        first.start()
+        assert in_first.wait(10)
+        second.start()
+        second.join(0.2)  # time to reach the lock; the order check below holds either way
+    finally:
+        release.set()
+        for t in (first, second):
+            if t.ident is not None:  # started
+                t.join(10)
+    assert not first.is_alive() and not second.is_alive()
+    assert not errors, errors
+    assert benched == ["first", "first", "second", "second"]
