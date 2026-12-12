@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import builtins
+import contextlib
 import os
 import sys
 import threading
@@ -401,8 +402,7 @@ class Autotuner:
             if key not in self.cache:
                 # One sweep at a time per tuner: threads share tuners, and the sweep
                 # keeps per-call state on self (nargs, the L2-cold argument sets).
-                self._tune_lock.acquire()
-                try:
+                with self._tune_lock, self._keep_sweep_state():
                     if key not in self.cache:
                         self.nargs = dict(zip(self.arg_names, args))
                         used_cached_result = False
@@ -575,9 +575,6 @@ class Autotuner:
                             )
                         else:
                             _call_on_device(device, benchmark)
-                finally:
-                    self.nargs = None
-                    self._tune_lock.release()
 
             config = self.cache[key]
         else:
@@ -593,6 +590,21 @@ class Autotuner:
                 f"{self.bench_time:.2f}s; best config selected: {self.best_config};"
             )
         return self.fn(*args, **kwargs, **config.all_kwargs())
+
+    @contextlib.contextmanager
+    def _keep_sweep_state(self):
+        """Give the per-call state a sweep keeps on self back as it was: a tuned function
+        may make a cold call into its own tuner from a bench (same thread, the lock is
+        reentrant), and that sweep must not leave the outer one without its state."""
+        saved = (
+            getattr(self, "nargs", None),
+            getattr(self, "_l2_cold_arg_sets", None),
+            getattr(self, "_l2_cold_kwarg_sets", None),
+        )
+        try:
+            yield
+        finally:
+            self.nargs, self._l2_cold_arg_sets, self._l2_cold_kwarg_sets = saved
 
     def prune_configs(self, kwargs: Dict) -> List[Any]:
         pruned_configs = self.configs

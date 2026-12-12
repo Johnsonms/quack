@@ -399,19 +399,23 @@ def test_autotune_and_bench_run_on_the_inputs_device(monkeypatch):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-def test_autotune_warm_call_during_a_sweep(monkeypatch):
-    """A warm call made while a sweep is running (here: from inside its bench) used to
-    clear ``self.nargs``, and the sweep's next candidate failed with a TypeError."""
+@pytest.mark.parametrize("inner", ["warm", "cold"])
+def test_autotune_call_during_a_sweep(monkeypatch, inner):
+    """A call into the tuner made while it sweeps (here: from inside its bench, on the same
+    thread) used to clear ``self.nargs``, and the sweep's next candidate failed with a
+    TypeError. A cold inner call sweeps its own key and gives the outer sweep its state back."""
     import quack.autotuner as at
     from quack.autotuner import Autotuner, AutotuneConfig
 
     monkeypatch.setattr(at, "_gpu_warmup", lambda *a, **k: None)
-    warm_x, cold_x = torch.empty(4, device="cuda"), torch.empty(8, device="cuda")
+    warm_x, cold_x, inner_x = (torch.empty(n, device="cuda") for n in (4, 8, 16))
+    nested = []
 
     def bench(fn, quantiles=None, **kw):
         fn()
-        if tuner.cache:  # the warm key is tuned: this is the cold sweep
-            tuner(warm_x)
+        if tuner.cache and not nested:  # first candidate of the outer (cold_x) sweep
+            nested.append(inner)
+            tuner(warm_x if inner == "warm" else inner_x)
         return [1.0, 1.0, 1.0]
 
     tuner = Autotuner(
@@ -422,7 +426,8 @@ def test_autotune_warm_call_during_a_sweep(monkeypatch):
     )
     tuner(warm_x)
     tuner(cold_x)
-    assert len(tuner.cache) == 2
+    assert nested == [inner]
+    assert len(tuner.cache) == (2 if inner == "warm" else 3)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
@@ -451,9 +456,17 @@ def test_autotune_sweeps_on_one_tuner_do_not_interleave(monkeypatch):
         configs=[AutotuneConfig(block=b) for b in (0, 1)],
         do_bench=bench,
     )
+    errors = []
+
+    def sweep(x):
+        try:
+            tuner(x)
+        except BaseException as e:  # a thread's exception does not reach pytest by itself
+            errors.append(e)
+
     first, second = (
         threading.Thread(
-            target=tuner, args=(torch.empty(n, device="cuda"),), name=name, daemon=True
+            target=sweep, args=(torch.empty(n, device="cuda"),), name=name, daemon=True
         )
         for n, name in ((4, "first"), (8, "second"))
     )
@@ -468,4 +481,5 @@ def test_autotune_sweeps_on_one_tuner_do_not_interleave(monkeypatch):
             if t.ident is not None:  # started
                 t.join(10)
     assert not first.is_alive() and not second.is_alive()
+    assert not errors, errors
     assert benched == ["first", "first", "second", "second"]
