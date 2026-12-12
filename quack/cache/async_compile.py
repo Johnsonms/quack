@@ -254,45 +254,32 @@ def _submitter_pkg_dir() -> str:
     return os.path.realpath(os.path.dirname(quack.__file__))
 
 
-def _worker_import_mismatch() -> Optional[str]:
-    """Probe (run inside a worker): the import-mismatch error, or None."""
-    return _IMPORT_MISMATCH
-
-
 @contextlib.contextmanager
 def _sidecar_import_env():
-    """Make the forkserver sidecar import ``quack`` from where the parent did.
+    """Make the forkserver sidecar import the ``quack`` this process imported.
 
-    The sidecar is a fresh ``python -c`` interpreter spawned once per
-    process (by :meth:`CompilePool.prewarm` or the first ``executor.submit``)
-    with the parent's environment. Python ignores the ``sys_path`` the parent
-    hands it (``forkserver.main`` accepts and drops it; 3.11 and 3.12 both), so the
-    sidecar's ``sys.path`` is ``['', $PYTHONPATH..., site]`` — the cwd first,
-    and nothing from the parent's own path. Two ways that diverges from the
-    parent, both silent until now:
+    The sidecar is a fresh ``python -c`` interpreter, spawned by
+    :meth:`CompilePool.prewarm` or the first submit, whose ``sys.path`` starts
+    with the cwd. CPython before 3.12.8 / 3.13.1 (gh-117378; all of 3.11) also
+    drops the ``sys_path`` the parent hands ``forkserver.main``, so a cwd that
+    holds another ``quack`` (a checkout, a second worktree) is what the sidecar
+    preloads: every worker compiles that source under its own fingerprint and
+    every key falls back to an in-process recompile.
 
-    * the parent imported ``quack`` via ``sys.path[0]`` (a script next to the
-      package, or an uninstalled checkout) — the sidecar can't import it at
-      all; preload swallows the ImportError and every worker dies at init;
-    * the cwd holds a *different* ``quack`` (benchmark run from a checkout
-      against an installed wheel, a second worktree, ...) — the sidecar
-      imports that one, the worker compiles the wrong source and exports
-      under its own fingerprint, and every key comes back "compile succeeded
-      but .o was not exported" + a full in-process recompile.
-
-    Scoped to the submit that spawns the sidecar: PYTHONPATH gets the
-    parent's ``sys.path`` (cwd-relative entries resolved), and
-    PYTHONSAFEPATH drops the implicit cwd entry so it can't shadow. Forked
-    workers inherit the sidecar's (already-resolved) modules, so the env
-    never matters to them. ``_pool_initializer`` verifies the outcome.
+    For the window that spawns it, PYTHONPATH starts with the directory that
+    contains the imported package (independent of the cwd, also after a
+    chdir), then the parent's absolute ``sys.path`` entries; PYTHONSAFEPATH
+    drops the implicit cwd entry. The sidecar keeps both for its lifetime and
+    forked workers inherit them. A sidecar someone else started earlier is not
+    repaired: ``_pool_initializer`` reports the mismatch instead.
     """
     import sys
 
     saved = {k: os.environ.get(k) for k in ("PYTHONPATH", "PYTHONSAFEPATH")}
-    entries = []
+    entries = [os.path.dirname(_submitter_pkg_dir())]
     for entry in sys.path:
-        entry = entry or os.getcwd()  # '' is "the cwd at import time"
-        if entry not in entries:
+        # '' and relative entries mean "the cwd at submit time": skip them.
+        if os.path.isabs(entry) and entry not in entries:
             entries.append(entry)
     os.environ["PYTHONPATH"] = os.pathsep.join(entries)
     os.environ["PYTHONSAFEPATH"] = "1"
