@@ -311,7 +311,7 @@ def test_pool_wait_timeout_ignores_queue_time(tmp_path, monkeypatch):
     had started it, and jit_cache then compiled it again in-process. A job that is never
     started is given up after queue_timeout, one that compiles too long after timeout."""
     import quack.cache as cache_state
-    from quack.cache.jit import _compute_source_fingerprint, _key_to_hash
+    from quack.cache.jit import FileLock, _compute_source_fingerprint, _key_to_hash
 
     monkeypatch.setattr(cache_state, "CACHE_DIR", str(tmp_path))
     monkeypatch.setattr(cache_state, "CACHE_ENABLED", True)
@@ -335,13 +335,21 @@ def test_pool_wait_timeout_ignores_queue_time(tmp_path, monkeypatch):
         blocker = submit(_held_probe_compile, first)
         queued = submit(_alias_probe_compile, "queued")
         held(blocker)
-        threading.Timer(1.0, Path(first).touch).start()  # the compile ahead takes 1 s
-        assert pool.wait(queued, timeout=0.2) == ("done", None)
+        threading.Timer(2.0, Path(first).touch).start()  # the compile ahead takes 2 s
+        assert pool.wait(queued, timeout=1.0) == ("done", None)
 
         holder = submit(_held_probe_compile, second)  # holds the only worker to the end
         starved = submit(_alias_probe_compile, "starved")
         held(holder)
         state, err = pool.wait(starved, timeout=0.1, queue_timeout=0.5)
+        assert state == "failed" and "not started" in err, err
+
+        # Another process compiles the same key for 0.3 s while ours is still queued: once the
+        # lock is free again the job is back on the queue clock, not on the compile clock.
+        other = FileLock(root / f"{starved}.lock", exclusive=True)
+        other.__enter__()
+        threading.Timer(0.3, other.__exit__, (None, None, None)).start()
+        state, err = pool.wait(starved, timeout=0.5, queue_timeout=1.0)
         assert state == "failed" and "not started" in err, err
         state, err = pool.wait(holder, timeout=0.3)
         assert state == "failed" and "still compiling" in err, err

@@ -504,8 +504,8 @@ class CompilePool:
         self, sha: str, timeout: float = 180.0, queue_timeout: float = POOL_QUEUE_TIMEOUT_S
     ) -> tuple[str, Optional[str]]:
         """Block until ``sha`` leaves ``'pending'``. ``timeout`` starts once the key's flock is
-        held (jit_cache holds it for the whole compile and export), so queue time does not
-        count; a job whose lock is never taken is given up after ``queue_timeout``."""
+        held (jit_cache holds it for the whole compile and export) and stops when it is free
+        again, so queue time does not count; a job not started in ``queue_timeout`` fails."""
         lock_path = self._lock_path(sha)
         start = time.monotonic()
         deadline = None
@@ -514,8 +514,13 @@ class CompilePool:
             if state != "pending":
                 return state, err
             now = time.monotonic()
+            held = lock_path is None or _flock_held_exclusively(lock_path)
+            if deadline is not None and not held:
+                # Free again while still pending: another process compiled the key and our
+                # job has not started yet, so it is back in the queue.
+                deadline, start = None, now
             if deadline is None:
-                if lock_path is None or _flock_held_exclusively(lock_path):
+                if held:
                     deadline = now + timeout
                 elif now - start >= queue_timeout:
                     return "failed", (
