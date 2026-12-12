@@ -97,7 +97,8 @@ def drain_fallbacks() -> list[Fallback]:
 
 def pool_bypass_reason() -> Optional[str]:
     """Why a pool that exists is not being used for this call, else None."""
-    return "suppressed" if _active_pool is not None and _suppress_depth > 0 else None
+    pool = _active_pool if _active_pool is not None else getattr(_wait_tls, "scope_pool", None)
+    return "suppressed" if pool is not None and _suppress_depth > 0 else None
 
 
 def _flock_held_exclusively(lock_path: str) -> bool:
@@ -581,7 +582,9 @@ def deactivate() -> None:
 
 
 def get_active_pool() -> Optional[CompilePool]:
-    return None if _suppress_depth > 0 else _active_pool
+    if _suppress_depth > 0:
+        return None
+    return _active_pool if _active_pool is not None else getattr(_wait_tls, "scope_pool", None)
 
 
 @contextlib.contextmanager
@@ -590,28 +593,31 @@ def pool_scope():
 
     Reuses the globally active pool when one exists (e.g. the pytest
     ``--async-compile`` session pool); otherwise activates a temporary pool
-    backed by the shared executor and deactivates it on exit — so
-    ``CompilePending`` can only escape into code inside the block, never
-    into unrelated user code paths.
+    backed by the shared executor, for the calling thread only, and
+    deactivates it on exit — so ``CompilePending`` can only escape into code
+    inside the block, never into unrelated user code paths or other threads.
 
     This is how the autotuner overlaps candidate-config compilation with
     benchmarking: the bench loop runs inside ``pool_scope()``, catches
     ``CompilePending`` per config, and retries a config once its ``.o``
     lands (see ``Autotuner.__call__``).
     """
-    global _active_pool
     prev_wait = getattr(_wait_tls, "depth", 0)
     _wait_tls.depth = 0
     try:
-        if _active_pool is not None:
-            yield _active_pool
+        pool = _active_pool if _active_pool is not None else getattr(_wait_tls, "scope_pool", None)
+        if pool is not None:  # the session pool, or this thread's enclosing scope
+            yield pool
             return
+        # This thread's only: another thread's jit_cache miss must not see it (it would
+        # raise CompilePending in code that does not catch it), and its shutdown must not
+        # cancel another thread's sweep.
         pool = CompilePool(executor=get_shared_executor())
-        _active_pool = pool
+        _wait_tls.scope_pool = pool
         try:
             yield pool
         finally:
-            _active_pool = None
+            _wait_tls.scope_pool = None
             pool.shutdown()
     finally:
         _wait_tls.depth = prev_wait
