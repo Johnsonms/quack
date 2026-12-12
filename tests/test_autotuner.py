@@ -399,8 +399,13 @@ def test_autotune_and_bench_run_on_the_inputs_device(monkeypatch):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize(
+    "oom",
+    [torch.cuda.OutOfMemoryError("CUDA out of memory"), RuntimeError("CUDA error: out of memory")],
+    ids=["torch_oom", "runtime_error"],
+)
 @pytest.mark.parametrize("l2_cold", [False, True])
-def test_autotune_oom_sweep_is_not_persisted(monkeypatch, tmp_path, l2_cold):
+def test_autotune_oom_sweep_is_not_persisted(monkeypatch, tmp_path, l2_cold, oom):
     """A sweep in which a candidate ran out of memory is used by this process only, so
     the next process benches again; a sweep with any other failure is persisted."""
     import quack.autotuner as at
@@ -438,7 +443,7 @@ def test_autotune_oom_sweep_is_not_persisted(monkeypatch, tmp_path, l2_cold):
         return tuner.cache[next(iter(tuner.cache))].kwargs["block"], state["benched"]
 
     files = lambda: list(tmp_path.rglob("*.autotune.json"))  # noqa: E731
-    assert sweep(torch.cuda.OutOfMemoryError("CUDA out of memory")) == (1, 2)
+    assert sweep(oom) == (1, 2)
     assert not files()  # not written
     assert sweep(None) == (0, 2) and len(files()) == 1  # benched again
     files()[0].unlink()

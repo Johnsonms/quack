@@ -122,11 +122,11 @@ class _OutOfMemoryTimings(list):
 
 def _failed_timings(e: BaseException) -> list:
     inf = [float("inf"), float("inf"), float("inf")]
-    return (
-        _OutOfMemoryTimings(inf)
-        if isinstance(e, (torch.cuda.OutOfMemoryError, MemoryError))
-        else inf
+    # A kernel launch (rather than the torch allocator) reports it as a plain RuntimeError.
+    oom = isinstance(e, (torch.cuda.OutOfMemoryError, MemoryError)) or (
+        isinstance(e, RuntimeError) and "out of memory" in str(e)
     )
+    return _OutOfMemoryTimings(inf) if oom else inf
 
 
 def _call_on_device(device, fn, *args, **kwargs):
