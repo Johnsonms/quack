@@ -957,28 +957,34 @@ def test_cross_entropy_target_logit_aliasing_and_invalid_targets():
 
 def test_cross_entropy_fwd_dx_occupancy_hint_smem_fit():
     """CPU-only: the 768-threads/SM hint of the forward with dx is withheld where three
-    CTAs cannot fit in SMEM, so the carveout never exceeds 100 %."""
+    CTAs cannot fit in SMEM, so the carveout never exceeds 100 %, and for fp16 on SM90."""
+    from cutlass import BFloat16, Float16, Float32
+
     from quack.cross_entropy import CrossEntropy
 
     hint = CrossEntropy._occupancy_hint
     sm90, sm120 = 227 * 1024, 99 * 1024  # SMEM capacity per SM, excluding one CTA's reserve
     # bf16, 256 threads, tile 16384 (64 per thread), cluster 8 (N = 131072), stage 2
-    assert hint(16, 256, 16384, 8, 2, sm120) == {}
-    h = hint(16, 256, 16384, 8, 2, sm90)
+    assert hint(BFloat16, 12, 256, 16384, 8, 2, sm120) == {}
+    h = hint(BFloat16, 9, 256, 16384, 8, 2, sm90)
     assert h["min_blocks_per_mp"] == 3 and h["preferred_smem_carveout"] <= 100
     # cluster 2 (N = 32768): the same tile with fewer reduction slots just fits on SM120
-    h = hint(16, 256, 16384, 2, 2, sm120)
+    h = hint(BFloat16, 12, 256, 16384, 2, 2, sm120)
     assert h["min_blocks_per_mp"] == 3 and h["preferred_smem_carveout"] <= 100
+    # fp16: no hint on SM90 (already at 80 registers there), hint elsewhere
+    assert hint(Float16, 9, 256, 16384, 2, 2, sm90) == {}
+    assert hint(Float16, 10, 256, 16384, 2, 2, sm90)["min_blocks_per_mp"] == 3
     # out of scope: fp32, 128 threads, more than 64 elements per thread
-    assert hint(32, 256, 8192, 8, 2, sm90) == {}
-    assert hint(16, 128, 8192, 1, 2, sm90) == {}
-    assert hint(16, 256, 16392, 2, 2, sm90) == {}
+    assert hint(Float32, 9, 256, 8192, 8, 2, sm90) == {}
+    assert hint(BFloat16, 9, 128, 8192, 1, 2, sm90) == {}
+    assert hint(BFloat16, 9, 256, 16392, 2, 2, sm90) == {}
 
 
-def test_cross_entropy_fwd_dx_pool_carveout(through_pool, tmp_path, monkeypatch):
-    """The forward with dx at N = 32752 (256 threads, cluster 2) asks for 3 CTAs/SM, and a
-    GPU-blind compile keeps the occupancy hint's SMEM carveout."""
-    from cutlass import BFloat16, Int64
+@pytest.mark.parametrize("input_dtype", [torch.bfloat16, torch.float16])
+def test_cross_entropy_fwd_dx_pool_carveout(input_dtype, through_pool, tmp_path, monkeypatch):
+    """The forward with dx at N = 32752 (256 threads, cluster 2) asks for 3 CTAs/SM (not fp16
+    on SM90), and a GPU-blind compile keeps the occupancy hint's SMEM carveout."""
+    from cutlass import BFloat16, Float16, Int64
 
     from quack.cache import EXPORT_FUNC_NAME
     from quack.cross_entropy import CrossEntropy
@@ -986,7 +992,7 @@ def test_cross_entropy_fwd_dx_pool_carveout(through_pool, tmp_path, monkeypatch)
     # A cold key for the session pool, with 256 threads and 3 CTAs/SM.
     n = 32752
     torch.manual_seed(0)
-    x = torch.randn(4, n, device="cuda", dtype=torch.bfloat16)
+    x = torch.randn(4, n, device="cuda", dtype=input_dtype)
     target = torch.randint(0, n, (4,), device="cuda")
     (loss, dx), compiled = through_pool(
         lambda: cross_entropy_fwd(x, target, return_dx=True), cold=[CrossEntropy.compile]
@@ -1011,13 +1017,25 @@ def test_cross_entropy_fwd_dx_pool_carveout(through_pool, tmp_path, monkeypatch)
     monkeypatch.setattr(CrossEntropy, "_occupancy_hint", staticmethod(spy))
     (pool_obj,) = tmp_path.rglob("*.o")
     direct = CrossEntropy.compile.__wrapped__(
-        BFloat16, Int64, None, n, False, True, None, None, 8, None
+        BFloat16 if input_dtype == torch.bfloat16 else Float16,
+        Int64,
+        None,
+        n,
+        False,
+        True,
+        None,
+        None,
+        8,
+        None,
     )
     assert len(hints) == 1, "the forward with dx no longer consults the occupancy hint"
-    if not hints[0]:
-        major, minor = torch.cuda.get_device_capability()
+    major, minor = torch.cuda.get_device_capability()
+    if major == 9 and input_dtype == torch.float16:
+        assert hints[0] == {}, "fp16 on SM90 must not get the occupancy hint"
+    elif not hints[0]:
         pytest.skip(f"no occupancy hint for this tile on SM{major}{minor} (no room for 3 CTAs)")
-    assert hints[0]["min_blocks_per_mp"] == 3
+    else:
+        assert hints[0]["min_blocks_per_mp"] == 3
     direct_obj = tmp_path / "direct.o"
     direct.export_to_c(object_file_path=str(direct_obj), function_name=EXPORT_FUNC_NAME)
     assert pool_obj.read_bytes() == direct_obj.read_bytes()
