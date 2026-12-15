@@ -89,6 +89,31 @@ class CrossEntropy(ReductionBase, KernelSpec):
                 return
         self.cluster_n = max_cluster
 
+    @staticmethod
+    def _occupancy_hint(dtype_width, num_threads, tile_elems, cluster_n, stage, smem_capacity):
+        """Launch kwargs of softmax forward's 768-threads/SM hint for the two-pass forward
+        (with dx), or {} where it does not apply.
+
+        A 16-bit tile of at most 64 elements per thread fits in 80 registers, but ptxas can
+        land above: the fastmath exp2 of the masked-row fix takes N = 32768 to 94 registers
+        on SM90, which costs a CTA/SM at 256 threads. No hint where three CTAs cannot fit in
+        SMEM (SM120 at the largest tiles): the 80-register cap would buy nothing there.
+        """
+        if dtype_width != 16 or num_threads != 256 or tile_elems > 64 * num_threads:
+            return {}
+        occupancy = 768 // num_threads
+        # sX, the fp32 reduction slots and the cluster mbarriers, plus CUDA's 1 KiB per CTA.
+        smem_per_cta = tile_elems * dtype_width // 8 + (num_threads // 32) * cluster_n * stage * 4
+        if cluster_n > 1:
+            smem_per_cta += 8 * stage
+        smem_per_cta += 1024
+        smem_per_sm = smem_capacity + 1024  # the capacity excludes one CTA's reserve
+        if occupancy * smem_per_cta > smem_per_sm:
+            return {}
+        # Explicit carveout, as in softmax: GPU-blind (pool) compiles cannot derive it.
+        carveout = math.ceil(100 * occupancy * smem_per_cta / smem_per_sm)
+        return dict(min_blocks_per_mp=occupancy, preferred_smem_carveout=carveout)
+
     @cute.jit
     def __call__(
         self,
@@ -124,27 +149,16 @@ class CrossEntropy(ReductionBase, KernelSpec):
             cluster=[1, self.cluster_n, 1] if const_expr(self.cluster_n > 1) else None,
             stream=stream,
         )
-        # Softmax forward's 768-threads/SM hint (#302), on the two-pass forward with dx:
-        # a 16-bit tile of at most 64 elements per thread fits in 80 registers, but ptxas
-        # can land above (94 at N = 32768 on SM90 since the subtract-before-scale exp2 of
-        # #299), which costs a CTA/SM at 256 threads.
-        if const_expr(
-            self.dtype.width == 16
-            and not self.online_softmax
-            and num_threads == 256
-            and tiler_mn[0] * tiler_mn[1] <= 64 * num_threads
-        ):
-            occupancy = 768 // num_threads
-            launch_kwargs["min_blocks_per_mp"] = occupancy
-            # Explicit carveout for GPU-blind (pool) compiles, as in softmax: sX, the
-            # fp32 reduction slots, the cluster mbarriers and CUDA's 1 KiB per CTA.
-            red_bytes = (num_threads // 32) * self.cluster_n * self.stage * 4
-            smem_per_cta = tiler_mn[0] * tiler_mn[1] * self.dtype.width // 8 + red_bytes
-            if const_expr(self.cluster_n > 1):
-                smem_per_cta = smem_per_cta + 8 * self.stage
-            smem_per_sm = cutlass.memory.get_smem_capacity_in_bytes() + 1024
-            launch_kwargs["preferred_smem_carveout"] = math.ceil(
-                100 * occupancy * (smem_per_cta + 1024) / smem_per_sm
+        if const_expr(not self.online_softmax):  # the forward with dx
+            launch_kwargs.update(
+                self._occupancy_hint(
+                    self.dtype.width,
+                    num_threads,
+                    tiler_mn[0] * tiler_mn[1],
+                    self.cluster_n,
+                    self.stage,
+                    cutlass.memory.get_smem_capacity_in_bytes(),
+                )
             )
         self.kernel(
             mX,
