@@ -118,6 +118,34 @@ class CrossEntropy(ReductionBase, KernelSpec):
         self._cap_cluster_n(vecsize)
         tiled_copy, tiler_mn, threads_per_row = self._get_tiled_copy(vecsize=vecsize)
         num_threads = tiled_copy.size
+        launch_kwargs = dict(
+            grid=[cute.ceil_div(mX.shape[0], tiler_mn[0]), self.cluster_n, 1],
+            block=[num_threads, 1, 1],
+            cluster=[1, self.cluster_n, 1] if const_expr(self.cluster_n > 1) else None,
+            stream=stream,
+        )
+        # Softmax forward's 768-threads/SM hint (#302), on the two-pass forward with dx:
+        # a 16-bit tile of at most 64 elements per thread fits in 80 registers, but ptxas
+        # can land above (94 at N = 32768 on SM90 since the subtract-before-scale exp2 of
+        # #299), which costs a CTA/SM at 256 threads.
+        if const_expr(
+            self.dtype.width == 16
+            and not self.online_softmax
+            and num_threads == 256
+            and tiler_mn[0] * tiler_mn[1] <= 64 * num_threads
+        ):
+            occupancy = 768 // num_threads
+            launch_kwargs["min_blocks_per_mp"] = occupancy
+            # Explicit carveout for GPU-blind (pool) compiles, as in softmax: sX, the
+            # fp32 reduction slots, the cluster mbarriers and CUDA's 1 KiB per CTA.
+            red_bytes = (num_threads // 32) * self.cluster_n * self.stage * 4
+            smem_per_cta = tiler_mn[0] * tiler_mn[1] * self.dtype.width // 8 + red_bytes
+            if const_expr(self.cluster_n > 1):
+                smem_per_cta = smem_per_cta + 8 * self.stage
+            smem_per_sm = cutlass.memory.get_smem_capacity_in_bytes() + 1024
+            launch_kwargs["preferred_smem_carveout"] = math.ceil(
+                100 * occupancy * (smem_per_cta + 1024) / smem_per_sm
+            )
         self.kernel(
             mX,
             mTarget,
@@ -132,12 +160,7 @@ class CrossEntropy(ReductionBase, KernelSpec):
             tiled_copy,
             threads_per_row,
             vecsize,
-        ).launch(
-            grid=[cute.ceil_div(mX.shape[0], tiler_mn[0]), self.cluster_n, 1],
-            block=[num_threads, 1, 1],
-            cluster=[1, self.cluster_n, 1] if const_expr(self.cluster_n > 1) else None,
-            stream=stream,
-        )
+        ).launch(**launch_kwargs)
 
     @cute.kernel
     def kernel(

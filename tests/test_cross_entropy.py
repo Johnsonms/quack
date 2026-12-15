@@ -953,3 +953,36 @@ def test_cross_entropy_target_logit_aliasing_and_invalid_targets():
         (dx_mean_ref,) = torch.autograd.grad(loss_mean_ref, x_mean_ref)
         assert torch.isnan(dx_mean[invalid]).all()
         torch.testing.assert_close(dx_mean[~invalid], dx_mean_ref, atol=1e-5, rtol=1e-5)
+
+
+def test_cross_entropy_fwd_dx_pool_carveout(through_pool, tmp_path):
+    """A GPU-blind compile must preserve the forward-with-dx occupancy hint's SMEM carveout."""
+    from cutlass import BFloat16, Int64
+
+    from quack.cache import EXPORT_FUNC_NAME
+    from quack.cross_entropy import CrossEntropy
+
+    # A cold key for the session pool: 256 threads, cluster 2, 3 CTAs/SM.
+    n = 32752
+    torch.manual_seed(0)
+    x = torch.randn(4, n, device="cuda", dtype=torch.bfloat16)
+    target = torch.randint(0, n, (4,), device="cuda")
+    (loss, dx), compiled = through_pool(
+        lambda: cross_entropy_fwd(x, target, return_dx=True), cold=[CrossEntropy.compile]
+    )
+    assert compiled == 1
+    x_ref = x.float().requires_grad_()
+    loss_ref = F.cross_entropy(x_ref, target, reduction="none")
+    (dx_ref,) = torch.autograd.grad(loss_ref.sum(), x_ref)
+    torch.testing.assert_close(loss, loss_ref, atol=1e-4, rtol=1e-4)
+    torch.testing.assert_close(dx.float(), dx_ref, atol=1e-5, rtol=2e-2)
+
+    # Numerics alone can't detect a dropped launch attribute. Export the same
+    # specialization in this GPU-visible process, bypassing both cache layers.
+    (pool_obj,) = tmp_path.rglob("*.o")
+    direct = CrossEntropy.compile.__wrapped__(
+        BFloat16, Int64, None, n, False, True, None, None, 8, None
+    )
+    direct_obj = tmp_path / "direct.o"
+    direct.export_to_c(object_file_path=str(direct_obj), function_name=EXPORT_FUNC_NAME)
+    assert pool_obj.read_bytes() == direct_obj.read_bytes()
