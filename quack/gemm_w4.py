@@ -96,11 +96,21 @@ def gemm_w4a16(
     use_pdl: bool = True,
     wformat="qtip2s",  # W4_FORMATS name or DecodeFormat instance
     split_k: Optional[int] = None,  # None = auto: 2 when the grid starves the machine
+    split_k_buffers: Optional[tuple[Tensor, Tensor]] = None,  # see gemm()
 ) -> Tensor:
     weight = _weight(blob, sf, wformat, n_out, out)
     assert act.dtype == torch.bfloat16 and act.is_contiguous()
     cfg = _config(act, weight, tile_m, tile_n, cluster_n, max_swizzle_size, use_pdl)
-    return gemm(act, weight, out=out, config=cfg, tuned=False, alpha=tensor_scale, split_k=split_k)
+    return gemm(
+        act,
+        weight,
+        out=out,
+        config=cfg,
+        tuned=False,
+        alpha=tensor_scale,
+        split_k=split_k,
+        split_k_buffers=split_k_buffers,
+    )
 
 
 def quantize_act_per_token_fp8(act: Tensor):
@@ -125,6 +135,7 @@ def gemm_w4a8(
     max_swizzle_size: int = 8,
     split_k: Optional[int] = None,
     wformat: str = "int4sm",
+    split_k_buffers: Optional[tuple[Tensor, Tensor]] = None,  # see gemm()
 ) -> Tensor:
     """W4A8: sign-magnitude int4-g128 weights x e4m3 per-token activations.
 
@@ -166,6 +177,7 @@ def gemm_w4a8(
         out_dtype=torch.bfloat16,
         config=cfg,
         split_k=split_k,
+        split_k_buffers=split_k_buffers,
         tuned=False,
         sa=act_scale,
         sb=chan_scale.float() if folded else None,

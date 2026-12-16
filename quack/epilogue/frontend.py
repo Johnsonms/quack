@@ -1568,6 +1568,7 @@ class EpiMod(GemmMod):
         m_bins=None,  # configurable dynamic-M buckets under torch.compile
         split_k=None,  # None = auto (config.split_k), or explicit >= 1 (SERIAL/PARALLEL)
         split_k_mode=SplitKMode.SERIAL,
+        split_k_buffers=None,  # caller-owned (sem, ws); see gemm()
         _prepare=False,
         **operands,  # epilogue operand tensors/scalars by fn-parameter name
     ):
@@ -1728,6 +1729,13 @@ class EpiMod(GemmMod):
                 self, A.shape[-2], n_out_clip, n_pad_clip, C, operands, prepare=_prepare
             )
 
+        if split_k_buffers is not None and (
+            _prepare or torch.compiler.is_compiling() or (config is None and tuned)
+        ):
+            raise ValueError(
+                "split_k_buffers apply to eager calls with tuned=False or a config "
+                "(plans take them in run())"
+            )
         if torch.compiler.is_compiling():
             if epi_key_overrides is not None:
                 raise NotImplementedError(
@@ -1853,6 +1861,7 @@ class EpiMod(GemmMod):
                     torch.zeros(1, dtype=torch.int32, device=A.device)
                     if plan.scheduler_uses_semaphore
                     else None,
+                    split_k_buffers,
                 )
                 result = outs if store_d else {kk: v for kk, v in outs.items() if kk != "D"}
                 if n_out_clip is not None:
@@ -1998,6 +2007,7 @@ class EpiMod(GemmMod):
                 epi_key_overrides=epi_key_overrides,
                 ag_args=ag_args,
                 _launch=not _prepare,
+                split_k_buffers=split_k_buffers,
                 **launch_args,
             )
         replay = EpiPlan(

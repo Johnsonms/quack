@@ -377,6 +377,9 @@ def gemm(
     split_k_mode: int = SplitKMode.SERIAL,  # SERIAL/SEPARATE deterministic; PARALLEL fastest (arrival-order)
     config: Optional[GemmConfig] = None,
     m_bins: Optional[tuple[int, ...]] = None,
+    # (sem, ws) from plan.alloc_split_k_buffers, reused across calls instead of a
+    # per-call allocation; used only by an in-kernel split. Eager, tuned=False or config.
+    split_k_buffers: Optional[tuple[Tensor, Tensor]] = None,
 ) -> _Output:
     """Return alpha * (A @ B) + beta * c + bias. Only A and B are positional.
 
@@ -561,6 +564,7 @@ def gemm(
         m_bins=m_bins,
         split_k=split_k,
         split_k_mode=split_k_mode,
+        split_k_buffers=split_k_buffers,
         **operands,
     )
     return out_op if out_op is not None else result["D"]

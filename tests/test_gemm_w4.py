@@ -475,6 +475,54 @@ def test_occupancy2_split_k_one_wave_uses_sliced_workspace(monkeypatch):
 
 
 @sm90_only
+@pytest.mark.parametrize("w4a8", [False, True])
+def test_w4_wrapper_split_k_buffers(monkeypatch, w4a8):
+    """Caller-owned split-K buffers reach the launch: no per-call allocation on
+    the eager slow path or the warm fast path, output bit-equal to the per-call
+    path, and buffers that do not fit are rejected."""
+    import quack.gemm_runtime.host as host
+    from quack.epilogue.library import linear, scaled_mm
+    from quack.gemm_w4 import gemm_w4a8
+
+    if w4a8 and _ARCH != 9:
+        pytest.skip("W4A8 promote (int4sm) is SM90 only")
+    if w4a8:
+        af, sfa, blob, sf_blob, _ = _w4a8_setup(8, 1024, 8192, seed=19)
+        mod = scaled_mm
+
+        def run(**kw):
+            return gemm_w4a8(af, blob, sf_blob, act_scale=sfa, tile_m=128, tile_n=16, split_k=2, **kw)
+
+    else:
+        torch.manual_seed(19)
+        fmt = W4_FORMATS["qtip2s"]
+        blob, _ = fmt.prepare(_random_qtip_stream(fmt, 4096, 4096), None)
+        act = torch.randn(4, 4096, device="cuda", dtype=torch.bfloat16)
+        mod = linear
+
+        def run(**kw):
+            return gemm_w4a16(act, blob, wformat="qtip2s", split_k=2, **kw)
+
+    allocs = []
+    orig_alloc = host.alloc_split_k_kernel_buffers
+
+    def spy(*args, **kwargs):
+        allocs.append(orig_alloc(*args, **kwargs))
+        return allocs[-1]
+
+    monkeypatch.setattr(host, "alloc_split_k_kernel_buffers", spy)
+    ref = run()  # per-call buffers
+    assert len(allocs) == 1
+    bufs = allocs[0]
+    mod._call_cache.clear()  # eager slow path with caller buffers
+    assert torch.equal(run(split_k_buffers=bufs), ref)
+    assert torch.equal(run(split_k_buffers=bufs), ref)  # warm fast path
+    assert len(allocs) == 1
+    sem, ws = bufs
+    with pytest.raises(ValueError, match="split_k_buffers"):
+        run(split_k_buffers=(sem, ws[:16]))
+
+
 def test_w4_tile_m192_small_n_stays_occupancy1():
     """3-WG SM90 tile (192, 32) has 512 threads/CTA and must stay occupancy 1
     instead of entering the 1-WG occupancy-2 register budget (setmaxnreg deadlock)."""
