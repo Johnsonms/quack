@@ -953,3 +953,96 @@ def test_cross_entropy_target_logit_aliasing_and_invalid_targets():
         (dx_mean_ref,) = torch.autograd.grad(loss_mean_ref, x_mean_ref)
         assert torch.isnan(dx_mean[invalid]).all()
         torch.testing.assert_close(dx_mean[~invalid], dx_mean_ref, atol=1e-5, rtol=1e-5)
+
+
+def test_cross_entropy_fwd_dx_occupancy_hint_smem_fit():
+    """CPU-only: the 768-threads/SM hint of the forward with dx is withheld where three
+    CTAs cannot fit in SMEM, so the carveout never exceeds 100 %, and for fp16 on SM90."""
+    from cutlass import BFloat16, Float16, Float32
+
+    from quack.cross_entropy import CrossEntropy
+
+    hint = CrossEntropy._occupancy_hint
+    sm90, sm120 = 227 * 1024, 99 * 1024  # SMEM capacity per SM, excluding one CTA's reserve
+    # bf16, 256 threads, tile 16384 (64 per thread), cluster 8 (N = 131072), stage 2
+    assert hint(BFloat16, 12, 256, 16384, 8, 2, sm120) == {}
+    h = hint(BFloat16, 9, 256, 16384, 8, 2, sm90)
+    assert h["min_blocks_per_mp"] == 3 and h["preferred_smem_carveout"] <= 100
+    # cluster 2 (N = 32768): the same tile with fewer reduction slots just fits on SM120
+    h = hint(BFloat16, 12, 256, 16384, 2, 2, sm120)
+    assert h["min_blocks_per_mp"] == 3 and h["preferred_smem_carveout"] <= 100
+    # fp16: no hint on SM90 (already at 80 registers there), hint elsewhere
+    assert hint(Float16, 9, 256, 16384, 2, 2, sm90) == {}
+    assert hint(Float16, 10, 256, 16384, 2, 2, sm90)["min_blocks_per_mp"] == 3
+    # out of scope: fp32, 128 threads, more than 64 elements per thread
+    assert hint(Float32, 9, 256, 8192, 8, 2, sm90) == {}
+    assert hint(BFloat16, 9, 128, 8192, 1, 2, sm90) == {}
+    assert hint(BFloat16, 9, 256, 16392, 2, 2, sm90) == {}
+
+
+@pytest.mark.parametrize("n", [65536, 32752])
+@pytest.mark.parametrize("input_dtype", [torch.bfloat16, torch.float16])
+def test_cross_entropy_fwd_dx_pool_carveout(input_dtype, n, through_pool, tmp_path, monkeypatch):
+    """The forward with dx at an even N (65536) gets the occupancy hint where it applies
+    (3 CTAs/SM; none for fp16 on SM90), a non-even N (32752) does not ask for it, and a
+    GPU-blind compile keeps the launch attributes."""
+    from cutlass import BFloat16, Float16, Int64
+
+    from quack.cache import EXPORT_FUNC_NAME
+    from quack.cross_entropy import CrossEntropy
+
+    # Cold keys for the session pool; 256 threads (cluster 4 / 2 on SM90 and later).
+    torch.manual_seed(0)
+    x = torch.randn(4, n, device="cuda", dtype=input_dtype)
+    target = torch.randint(0, n, (4,), device="cuda")
+    (loss, dx), compiled = through_pool(
+        lambda: cross_entropy_fwd(x, target, return_dx=True), cold=[CrossEntropy.compile]
+    )
+    assert compiled == 1
+    x_ref = x.float().requires_grad_()
+    loss_ref = F.cross_entropy(x_ref, target, reduction="none")
+    (dx_ref,) = torch.autograd.grad(loss_ref.sum(), x_ref)
+    torch.testing.assert_close(loss, loss_ref, atol=1e-4, rtol=1e-4)
+    torch.testing.assert_close(dx.float(), dx_ref, atol=1e-5, rtol=2e-2)
+
+    # Numerics alone can't detect a dropped launch attribute. Export the same
+    # specialization in this GPU-visible process, bypassing both cache layers, and
+    # record the launch hint it asks for.
+    hints = []
+    orig = CrossEntropy._occupancy_hint
+
+    def spy(*args):
+        hints.append(orig(*args))
+        return hints[-1]
+
+    monkeypatch.setattr(CrossEntropy, "_occupancy_hint", staticmethod(spy))
+    (pool_obj,) = tmp_path.rglob("*.o")
+    direct = CrossEntropy.compile.__wrapped__(
+        BFloat16 if input_dtype == torch.bfloat16 else Float16,
+        Int64,
+        None,
+        n,
+        False,
+        True,
+        None,
+        None,
+        8,
+        None,
+    )
+    major, minor = torch.cuda.get_device_capability()
+    even_n = n == 65536  # N fills the cluster's tile: the kernel's is_even_N
+    if not even_n:
+        assert hints == [], "a non-even N must not consult the occupancy hint"
+    else:
+        assert len(hints) == 1, "the forward with dx no longer consults the occupancy hint"
+        if major == 9 and input_dtype == torch.float16:
+            assert hints[0] == {}, "fp16 on SM90 must not get the occupancy hint"
+        elif major in (9, 10, 12):  # this tile is in scope and 3 CTAs fit in SMEM
+            assert hints[0].get("min_blocks_per_mp") == 3, (
+                f"expected the occupancy hint on SM{major}{minor}"
+            )
+        else:
+            pytest.skip(f"the hint at N = {n} is not specified for SM{major}{minor}")
+    direct_obj = tmp_path / "direct.o"
+    direct.export_to_c(object_file_path=str(direct_obj), function_name=EXPORT_FUNC_NAME)
+    assert pool_obj.read_bytes() == direct_obj.read_bytes()
