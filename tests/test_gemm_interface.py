@@ -3789,3 +3789,42 @@ def test_per_cta_smem_capacity_and_stage_floor():
             )
 
     run_traced(_check_stages)
+
+
+def test_sm90_pingpong_without_cluster_caps_ab_stages():
+    """SM90 pingpong without a cluster runs 4 AB stages; the deepest pipeline that fits
+    is slower there. Clusters, cooperative and tiles below 128x128 keep the full depth,
+    and the SMEM the cap frees goes to epilogue stages."""
+    import cutlass
+    from quack.gemm import GemmDefaultSm90
+    from quack.testing.trace import run_traced
+
+    def _gemm(tile, cluster, pingpong):
+        return GemmDefaultSm90(
+            cutlass.Float32, cutlass.BFloat16, tile, cluster, pingpong=pingpong
+        )._max_ab_stage()
+
+    assert _gemm((128, 128), (1, 1, 1), True) == 4
+    assert _gemm((192, 128), (1, 1, 1), True) == 4
+    assert _gemm((128, 128), (2, 1, 1), True) is None
+    assert _gemm((128, 128), (1, 2, 1), True) is None
+    assert _gemm((128, 128), (1, 1, 1), False) is None
+    assert _gemm((128, 64), (1, 1, 1), True) is None
+
+    def _check_stages():
+        kw = dict(
+            cta_tile_shape_mnk=(128, 128, 64),
+            a_dtype=cutlass.BFloat16,
+            b_dtype=cutlass.BFloat16,
+            d_dtype=cutlass.BFloat16,
+            epi_tile=(64, 32),
+            smem_capacity=227 * 1024,
+            occupancy=1,
+            epilogue_args=GemmDefaultSm90.EpilogueArguments(),
+        )
+        full = GemmDefaultSm90._compute_stages(**kw)
+        capped = GemmDefaultSm90._compute_stages(**kw, max_ab_stage=4)
+        assert full[0] == 6 and capped[0] == 4
+        assert capped[1] > full[1] and capped[2] == full[2] == 0
+
+    run_traced(_check_stages)
