@@ -902,6 +902,17 @@ def abs_f16x2(a: Uint32, *, loc=None, ip=None) -> Uint32:
 
 
 @dsl_user_op
+def add_f16x2(a: Uint32, b: Uint32, *, loc=None, ip=None) -> Uint32:
+    """Packed f16x2 add via ``llvm.fadd``: one HADD2 (sm_53+), zero inline PTX, so a
+    constant operand stays a register. (``cute.arch.add_packed_f16x2`` is inline PTX,
+    which CuTe-DSL 4.8 lowers with an immediate constraint ptxas rejects for f16x2.)
+    """
+    va = _u32_to_f16x2(a, loc=loc, ip=ip).ir_value(loc=loc, ip=ip)
+    vb = _u32_to_f16x2(b, loc=loc, ip=ip).ir_value(loc=loc, ip=ip)
+    return _f16x2_ir_to_u32(llvm.fadd(va, vb, loc=loc, ip=ip), loc=loc, ip=ip)
+
+
+@dsl_user_op
 def min_f16x2(a: Uint32, b: Uint32, *, loc=None, ip=None) -> Uint32:
     """Packed f16x2 minimum via ``llvm.intr_minnum``: one HMNMX2 (sm_80+; fuses into
     3-input VHMNMX on sm_90+), zero inline PTX. (``cute.math.min`` lowers through
@@ -957,8 +968,8 @@ def _e2m1x4_rn_sw_prepack(
     s1 = Float32(2.0**-23)
     s2 = Float32(2.0**-24)
     s3 = Float32(2.0**-25)
-    c2 = Int32(0x00020002)
-    c4 = Int32(0x00040004)
+    c2 = Uint32(0x00020002)
+    c4 = Uint32(0x00040004)
     c7 = Uint32(0x00070007)
 
     v0, v1, v2, v3 = Float32(v0), Float32(v1), Float32(v2), Float32(v3)
@@ -966,37 +977,17 @@ def _e2m1x4_rn_sw_prepack(
 
     q1s_01 = cvt_f32x2_f16x2_satfinite(v0 * s1, v1 * s1, loc=loc, ip=ip)
     q1s_23 = cvt_f32x2_f16x2_satfinite(v2 * s1, v3 * s1, loc=loc, ip=ip)
-    q2_01 = Uint32(
-        cute.arch.add_packed_f16x2(
-            Int32(cvt_f32x2_f16x2_satfinite(a0 * s2, a1 * s2, loc=loc, ip=ip)),
-            c2,
-            loc=loc,
-            ip=ip,
-        )
+    q2_01 = add_f16x2(
+        cvt_f32x2_f16x2_satfinite(a0 * s2, a1 * s2, loc=loc, ip=ip), c2, loc=loc, ip=ip
     )
-    q2_23 = Uint32(
-        cute.arch.add_packed_f16x2(
-            Int32(cvt_f32x2_f16x2_satfinite(a2 * s2, a3 * s2, loc=loc, ip=ip)),
-            c2,
-            loc=loc,
-            ip=ip,
-        )
+    q2_23 = add_f16x2(
+        cvt_f32x2_f16x2_satfinite(a2 * s2, a3 * s2, loc=loc, ip=ip), c2, loc=loc, ip=ip
     )
-    q3_01 = Uint32(
-        cute.arch.add_packed_f16x2(
-            Int32(cvt_f32x2_f16x2_satfinite(a0 * s3, a1 * s3, loc=loc, ip=ip)),
-            c4,
-            loc=loc,
-            ip=ip,
-        )
+    q3_01 = add_f16x2(
+        cvt_f32x2_f16x2_satfinite(a0 * s3, a1 * s3, loc=loc, ip=ip), c4, loc=loc, ip=ip
     )
-    q3_23 = Uint32(
-        cute.arch.add_packed_f16x2(
-            Int32(cvt_f32x2_f16x2_satfinite(a2 * s3, a3 * s3, loc=loc, ip=ip)),
-            c4,
-            loc=loc,
-            ip=ip,
-        )
+    q3_23 = add_f16x2(
+        cvt_f32x2_f16x2_satfinite(a2 * s3, a3 * s3, loc=loc, ip=ip), c4, loc=loc, ip=ip
     )
     # On SM90 the outer min(min(|q1|, q2), min(q3, 7)) fuses into one HMNMX2 + one 3-input VHMNMX |R|.
     c01 = min_f16x2(
