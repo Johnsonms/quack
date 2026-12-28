@@ -900,6 +900,7 @@ print("RESULT ok")
 """
 
 
+@pytest.mark.long_running
 def test_exported_gemm_loads_after_importing_gemm_interface(tmp_path):
     """A saved exported program that calls gemm runs in a fresh interpreter once
     quack.gemm_interface is imported: importing it registers the quack:: GEMM ops."""
