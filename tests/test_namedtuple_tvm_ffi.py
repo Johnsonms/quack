@@ -3,6 +3,7 @@
 """Tests for NamedTuple-based arguments with TVM-FFI compilation."""
 
 import warnings
+from collections import namedtuple
 from typing import NamedTuple, Optional
 
 import pytest
@@ -118,6 +119,32 @@ def test_namedtuple_under_tuple_annotation():
     a = torch.randn(32, dtype=torch.float32, device="cuda")
     out = torch.zeros(32, dtype=torch.float32, device="cuda")
     compiled(MyArgs(mOut=out, mA=a))
+    torch.testing.assert_close(out, a * 2)
+
+
+def test_unannotated_namedtuple_under_redirecting_converter_hook(monkeypatch):
+    """A namedtuple() class (as minted for EpilogueArguments) under a hook that converts a
+    NamedTuple through its own class, as an older QuACK's patch does (torch vendors one
+    and installs it process-wide): every field must have a type hint."""
+    converter = pytest.importorskip("cutlass.cute._tvm_ffi_args_spec_converter")
+    original = getattr(converter, "_convert_single_arg", None)
+    if original is None:
+        pytest.skip("this CuTe-DSL has no _convert_single_arg to hook")
+
+    def redirect(arg, arg_name, arg_type, ctx, **kwargs):
+        if hasattr(type(arg), "_fields") and not hasattr(arg_type, "_fields"):
+            arg_type = type(arg)
+        return original(arg, arg_name, arg_type, ctx, **kwargs)
+
+    monkeypatch.setattr(converter, "_convert_single_arg", redirect)
+    Args = mlir_namedtuple(namedtuple("Args", ["mOut", "mA", "mUnused"], defaults=[None]))
+    n = cute.sym_int()
+    fakes = Args(*(fake_tensor(cute.Float32, (n,), divisibility=1) for _ in range(2)))
+    compiled = cute.compile(apply_tuple_annotated, fakes, options="--enable-tvm-ffi")
+
+    a = torch.randn(32, dtype=torch.float32, device="cuda")
+    out = torch.zeros(32, dtype=torch.float32, device="cuda")
+    compiled(Args(mOut=out, mA=a))
     torch.testing.assert_close(out, a * 2)
 
 

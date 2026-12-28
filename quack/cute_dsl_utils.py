@@ -1,6 +1,6 @@
 # Copyright (c) 2025, Tri Dao.
 
-from typing import Tuple, get_origin, get_type_hints
+from typing import Any, Tuple, get_origin, get_type_hints
 from functools import lru_cache, wraps
 from dataclasses import dataclass, fields
 
@@ -230,13 +230,21 @@ def mlir_namedtuple(cls):
     not a launch argument use a :class:`ParamsBase` dataclass, where they work. A
     compile-time choice of the caller belongs on the kernel object.
     """
-    for name, annotation in get_type_hints(cls).items():
+    hints = get_type_hints(cls)
+    for name, annotation in hints.items():
         if annotation is cutlass.Constexpr or get_origin(annotation) is cutlass.Constexpr:
             raise TypeError(
                 f"{cls.__name__}.{name}: a NamedTuple is a launch argument, so its fields cannot "
                 "be Constexpr. If it is only built inside @cute.jit code, make it a ParamsBase "
                 "dataclass; otherwise set the value on the kernel object."
             )
+    # A collections.namedtuple (e.g. the minted EpilogueArguments) has no annotations. Give
+    # each field Any, so code that reads the type hints of every field sees all of them: an
+    # older QuACK's TVM-FFI converter hook (the copy vendored in torch installs it
+    # process-wide) looks each field up and raised KeyError. The value still decides the
+    # type, as for a plain tuple.
+    if missing := [name for name in cls._fields if name not in hints]:
+        cls.__annotations__ = {**hints, **dict.fromkeys(missing, Any)}
     cls.__c_pointers__ = lambda self: get_c_pointers(tuple(self))
     cls.__get_mlir_types__ = lambda self: get_mlir_types(tuple(self))
     cls.__extract_mlir_values__ = lambda self: cutlass.extract_mlir_values(tuple(self))
